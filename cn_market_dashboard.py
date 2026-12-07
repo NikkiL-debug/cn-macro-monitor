@@ -245,7 +245,7 @@ def _read_csv(name: str) -> pd.DataFrame | None:
         return None
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def load_data(force_refresh: bool = False) -> dict:
     """优先用仓库里已提交的快照（云端秒开）；连快照都没有时才现抓。
 
@@ -253,6 +253,10 @@ def load_data(force_refresh: bool = False) -> dict:
     若每次 TTL 过期都重抓，云端每 15 分钟就会有一个访客干等 5 分钟。
     现改为「GitHub Actions 每日生成快照 → 提交进仓库 → 页面直接读」，
     抓取时间挪到离线，访客永远等待 ~1s。
+
+    TTL 取 300s 而不是更久：现在读的是本地文件，代价只有几毫秒，
+    而 Actions 一天会提交两次快照。TTL 太长会出现「仓库已更新、页面还是旧数」，
+    Streamlit Cloud 又不是每次 push 都立刻重启 —— 短 TTL 能让新快照在 5 分钟内自动生效。
     """
     snap = None if force_refresh else D.load_latest_snapshot()
     if snap is None:
