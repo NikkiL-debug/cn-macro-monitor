@@ -344,6 +344,17 @@ for key in ("hs300", "zz1000"):
 y10_now = float(y10_df["y10"].iloc[-1]) if y10_df is not None and not y10_df.empty else None
 erp_h = erp_info.get("hs300")
 erp_s = erp_info.get("zz1000")
+
+# 展示用的 10Y 必须与 ERP 实际使用的那一天一致。
+# 否则会出现"卡片写 12-07 的利率、ERP 却是拿 12-04 的利率算的"——两个 as-of 混在一行里，
+# 这正是我在美股版里指出过的那个毛病。国债序列通常比指数 PE 早更新一天，很容易踩到。
+if erp_h:
+    y10_shown = float(erp_h["y10"])
+    y10_asof = erp_h["as_of"]
+else:
+    y10_shown = y10_now
+    y10_asof = y10_df["date"].iloc[-1].date() if y10_df is not None and not y10_df.empty else None
+
 erp_buffer_bp = round(erp_h["erp"] * 100, 0) if erp_h else None
 
 # --- 4.2 两融 ---
@@ -749,11 +760,14 @@ zz_c, zz_chg, zz_d = idx_last("zz1000")
 kpi = []
 kpi.append(("沪深300", f"{hs_c:,.0f}" if hs_c else "—", hs_chg, f"as-of {hs_d}" if hs_d else ""))
 kpi.append(("中证1000", f"{zz_c:,.0f}" if zz_c else "—", zz_chg, f"小盘代表" ))
-kpi.append(("10Y 国债", f"{y10_now:.2f}%" if y10_now is not None else "—", None,
-            "历史极低区" if y10_now is not None and y10_now < 2.0 else "正常区间"))
+kpi.append(("10Y 国债", f"{y10_shown:.2f}%" if y10_shown is not None else "—", None,
+            (f"as-of {y10_asof}" if y10_asof else "")
+            + (" · 历史极低区" if y10_shown is not None and y10_shown < 2.0 else "")))
 kpi.append(("两融占流通市值", f"{mg_v['rzyezb']:.2f}%" if mg_v else "—", None,
             f"{mg_v['rzyezb_pct']:.0f} 分位" if mg_v else "数据缺失"))
-kpi.append(("涨停 / 跌停", f"{zt}/{dt}" if zt is not None else "—", None, "当日"))
+_lim_date = (snap.get("limits") or {}).get("date") or ""
+_lim_sub = (f"as-of {_lim_date[4:6]}-{_lim_date[6:8]}" if len(_lim_date) == 8 else "日期未知")
+kpi.append(("涨停 / 跌停", f"{zt}/{dt}" if zt is not None else "—", None, _lim_sub))
 kpi.append(("沪深300 ERP", f"{erp_h['erp']:+.2f}%" if erp_h else "—", None,
             f"{erp_h['erp_pct']:.0f} 分位" if erp_h else ""))
 
@@ -876,7 +890,7 @@ with c1:
                                  line=dict(color="#60a5fa", width=1.6)))
         fig.add_hline(y=0, line=dict(color="#ef4444", width=1, dash="dash"))
         fig.add_hline(y=float(s.quantile(0.2)), line=dict(color="#f59e0b", width=0.8, dash="dot"))
-        fig.update_layout(title=dict(text=f"沪深300 股权风险溢价（10Y 国债 {y10_now:.2f}%）",
+        fig.update_layout(title=dict(text=f"沪深300 股权风险溢价（10Y 国债 {y10_shown:.2f}% · as-of {y10_asof}）",
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
         fig.update_yaxes(ticksuffix="%")
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
