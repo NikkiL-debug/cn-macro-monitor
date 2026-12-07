@@ -605,7 +605,8 @@ def render_layer(key: str) -> str:
     if key == "leverage":
         if mg_v:
             items.append(("两融余额占比", f"{mg_v['rzyezb']:.2f}%",
-                          f"{mg_v['rzye_yi']:.0f} 亿 · {mg_v['rzyezb_pct']:.0f} 分位（2015 起）",
+                          f"{mg_v['rzye_yi']:.0f} 亿 · {mg_v['rzyezb_pct']:.0f} 分位（2015 起）"
+                          f" · as-of {str(mg_v['as_of'])[5:]}",
                           grade_high_bad(mg_v["rzyezb"], "rzyezb")))
             items.append(("两融净买入", f"{mg_v['rz_5d']:+.0f} 亿" if mg_v["rz_5d"] is not None else "—",
                           f"5 日累计 · 当日 {mg_v['rzjme_yi']:+.0f} 亿",

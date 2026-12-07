@@ -23,6 +23,20 @@ import cn_data as D
 MIN_BREADTH = 120          # 广度样本低于此值视为不可用（目标 200）
 
 
+def _margin_asof() -> str:
+    """两融是当晚最后一个落地的源，日志里必须打出来，否则看不出"今天到底有没有两融"。
+
+    2026-12-07 实测：19:15 两融仍停在 12-04，而中证 PE 已到 12-07 ——
+    两者差一天，页面若不标 as-of 就会被当成同一天数据读。
+    """
+    try:
+        import pandas as pd
+        s = pd.read_csv(D.CACHE / "margin.csv")["date"]
+        return str(s.iloc[-1])
+    except Exception:
+        return "读取失败"
+
+
 def main() -> int:
     t0 = time.time()
     snap = D.build_snapshot()
@@ -47,7 +61,7 @@ def main() -> int:
     print(f"  广度           {br.get('ma20_pct')}% / {br.get('ma60_pct')}%  "
           f"样本 {br.get('ok')}/{br.get('tried')}  as-of {br.get('as_of')}")
     print(f"  涨跌停         {lim.get('date')}  涨停 {lim.get('zt')} / 跌停 {lim.get('dt')}")
-    print(f"  两融 as-of     {(snap.get('margin_as_of') or '见 margin.csv')}")
+    print(f"  两融 as-of     {_margin_asof()}")
     print("-" * 56)
     for k, v in checks.items():
         print(f"  {'OK ' if v else 'FAIL'}  {k}")
