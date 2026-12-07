@@ -1,0 +1,8 @@
+# Streamlit Community Cloud 会按这个文件安装依赖
+# 注意：streamlit 必须 >=1.51.0 —— st.plotly_chart 的 width= 参数是 1.51 才加入的，
+# 写成更低的版本（如 1.50）会在渲染图表时抛 TypeError。
+streamlit>=1.51.0
+pandas>=2.2
+plotly>=5.20
+requests>=2.31
+lxml>=5.0          # cn_data.py 用 pd.read_html 解析中债页面，缺 lxml 会直接报错

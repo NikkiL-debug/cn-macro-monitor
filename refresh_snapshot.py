@@ -1,0 +1,65 @@
+"""refresh_snapshot.py — 离线生成一份快照，并校验完整度。
+
+用途
+----
+GitHub Actions 每天收盘后跑一次，产出 cache/ 下的快照与 CSV 并提交进仓库；
+页面上线后直接读这份快照，访客不用等 5 分钟的抓取。
+
+为什么要有校验
+--------------
+Actions 跑在海外机房，访问中证/中债/新浪可能偶发超时。若不校验就把残缺快照提交上去，
+页面会悄悄变成"全是灰灯"而没人发现。所以这里只在核心源齐全时才返回 0（允许提交）；
+否则返回 1，让工作流变红并保留上一份好数据 —— 页面会显示"数据过期"而不是假装正常。
+
+退出码：0 可提交 / 1 数据不完整
+"""
+from __future__ import annotations
+
+import sys
+import time
+
+import cn_data as D
+
+MIN_BREADTH = 120          # 广度样本低于此值视为不可用（目标 200）
+
+
+def main() -> int:
+    t0 = time.time()
+    snap = D.build_snapshot()
+    el = time.time() - t0
+
+    idx_ok = snap.get("index_ok") or {}
+    br = snap.get("breadth") or {}
+    lim = snap.get("limits") or {}
+
+    checks = {
+        "指数(中证)": all(idx_ok.get(k) for k in ("hs300", "zz500", "zz1000")),
+        "10Y国债(中债)": bool(snap.get("y10_ok")),
+        "两融(东财)": bool(snap.get("margin_ok")),
+        "全A列表(新浪)": bool(snap.get("list_ok")),
+        f"均线广度≥{MIN_BREADTH}只": int(br.get("ok") or 0) >= MIN_BREADTH,
+        "涨跌停池": lim.get("zt") is not None or lim.get("dt") is not None,
+    }
+
+    print("=" * 56)
+    print(f"快照完成，耗时 {el:.1f}s")
+    print(f"  指数 as-of     {idx_ok}")
+    print(f"  广度           {br.get('ma20_pct')}% / {br.get('ma60_pct')}%  "
+          f"样本 {br.get('ok')}/{br.get('tried')}  as-of {br.get('as_of')}")
+    print(f"  涨跌停         {lim.get('date')}  涨停 {lim.get('zt')} / 跌停 {lim.get('dt')}")
+    print(f"  两融 as-of     {(snap.get('margin_as_of') or '见 margin.csv')}")
+    print("-" * 56)
+    for k, v in checks.items():
+        print(f"  {'OK ' if v else 'FAIL'}  {k}")
+    print("=" * 56)
+
+    bad = [k for k, v in checks.items() if not v]
+    if bad:
+        print(f"\n数据不完整：{', '.join(bad)}")
+        print("不提交快照，保留上一份可用数据（页面会显示数据过期提示）。")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,18 @@
+# 注意：cache/ 必须提交进仓库！
+# 它存的是每日快照(snap_*.json)与指数/两融 CSV，是云端"秒开"的数据源。
+# 不提交的话，第一个访客要现场抓 5 分钟。
+# cache/
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地密钥，绝不能提交
+.streamlit/secrets.toml
+
+# 一次性探测脚本与交付文档不入库
+_*.py
+out/
+.DS_Store
+Thumbs.db

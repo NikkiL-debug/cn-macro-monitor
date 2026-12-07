@@ -1,0 +1,2 @@
+# 统一换行符：Actions 在 Linux 上跑，CRLF 容易在 heredoc / sed 上出意外
+* text=auto eol=lf
