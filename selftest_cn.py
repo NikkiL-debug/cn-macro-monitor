@@ -254,6 +254,7 @@ BASE = dict(
     erp=6.0, erp_pct=80.0, erp_pct_3y=65.0, pe_pct=50.0, erp_gap_bp=90.0, y10=1.55,
     erp_s={"erp": 2.6, "erp_pct": 90.0, "erp_pct_3y": 80.0, "pe": 24.0, "pe_pct": 33.0},
     ma20=62.0, ma60=58.0, style20=0.0, micro20=0.0, idx20_chg=1.0,
+    dd250=-10.0,
 )
 
 
@@ -267,7 +268,7 @@ r = decide(mk())
 check("零缺失全绿 -> all_green", "all_green" in r["triggers"], True)
 check("零缺失全绿 -> 三层皆绿", set(r["level"].values()), {"green"})
 check("零缺失 -> n_unknown = 0", r["n_unknown"], 0)
-check("零缺失 -> n_items = 11", r["n_items"], 11)
+check("零缺失 -> n_items = 8", r["n_items"], 8)
 
 r = decide({})
 check("全空输入不抛异常", isinstance(r, dict), True)
@@ -328,10 +329,19 @@ check("成交额 0.62x -> 地量", "amt_dry" in r["triggers"], True)
 check_true("地量文案说「地量」", "地量" in r["title"])
 check("地量不许把杠杆层判红（情绪冰点≠杠杆风险）", r["level"]["leverage"], "green")
 
-r = decide(mk(zt=40, amt_ratio=1.60))
-check("放量但涨停不足 -> 单列放量分支", "amt_hot" in r["triggers"], True)
-check("放量计入情绪层判级", r["level"]["leverage"], "red")
+# 2026-12 修订：放量本身不是看空理由（放量后 20 日 +3.14%，20 次事件 15 次为正）。
+# 只有「高位 + 放量」才警示，而且它不再计入杠杆层判级。
+r = decide(mk(zt=40, amt_ratio=1.60, dd250=-2.0))
+check("高位放量 -> 走 amt_hot_high", "amt_hot_high" in r["triggers"], True)
+check_true("标题说「高位放量」", "高位放量" in r["title"])
+check("放量不再计入杠杆层判级（1.60x 仍绿灯）", r["level"]["leverage"], "green")
 check("放量不许走「趋势转弱」文案", "trend_red" in r["triggers"], False)
+
+r = decide(mk(zt=40, amt_ratio=1.60, dd250=-20.0, ma60=45.0, idx20_chg=-3.0))
+check("低位放量 -> 不喊高潮", "amt_hot_high" in r["triggers"], False)
+
+r = decide(mk(amt_ratio=2.50))
+check("极端放量但位置未知也不判级", r["level"]["leverage"], "green")
 
 r = decide(mk(erp_pct=86.0, pe_pct=51.0))
 check("ERP 86 但 PE 51 -> 标记伪便宜", "erp_pe_divergence" in r["triggers"], True)
@@ -361,17 +371,29 @@ check("只有一侧为负 -> 不硬下结论", ss(-6.0, None), "large")
 check("两侧都缺 -> 无结论", ss(None, None), None)
 check("0 值不当作负（0 是持平）", ss(0.0, -7.9), "mixed")
 
-r = decide(mk(style20=-6.56, micro20=-7.90))
-check("小盘/微盘双弱 -> 走 mixed_large", "mixed_large" in r["triggers"], True)
-check_true("标题点名「减配小盘」", "减配小盘" in r["title"])
-check("标题不再只说「重结构轻指数」", "重结构轻指数" in r["title"], False)
-check_true("chips 里有具体方向", any("大盘权重" in c[0] for c in r["chips"]))
+# 2026-12 修订：风格指标是均值回复的，「减配小盘」等于在底部卖。
+# 现在按极端程度分流：未到极端 → 不追跌不抢反弹；到极端 → 明确说别追跌。
+r = decide(mk(style20=-6.56, micro20=-7.90, ma60=48.0))
+check("双弱但未到极端 -> mixed_large", "mixed_large" in r["triggers"], True)
+check_true("标题说「未到极端」", "未到极端" in r["title"])
+check("不再喊「减配小盘」", "减配小盘" in r["title"], False)
+check("不再说行话「重结构轻指数」", "重结构轻指数" in r["title"], False)
+
+r = decide(mk(style20=-12.0, micro20=-15.0, ma60=48.0))
+check("双弱且到极端 -> 仍走 mixed_large", "mixed_large" in r["triggers"], True)
+check_true("极端弱时标题说「别追跌」", "别追跌" in r["title"])
+check_true("标题/说明点出「均值回复」", "均值回复" in (r["title"] + r["detail"]))
+check("极端弱时 chips 不出现「减配」", any("减配" in c[0] for c in r["chips"]), False)
+
+r = decide(mk(style20=3.0, micro20=10.0, ma60=48.0))
+check_true("微盘 >=9% 走拥挤分支", "微盘拥挤" in r["title"])
+check_true("拥挤时给出负超额证据", "-1.71" in r["detail"] or "负超额" in r["detail"])
 
 # 注意：style20/micro20 双强时三层会全绿 -> 走 all_green；所以要把 MA60 压低，
 # 让趋势层停在黄灯，才能真正落到「结构分化」分支里。
 r = decide(mk(style20=3.0, micro20=4.0, ma60=48.0))
 check("小盘/微盘双强 -> 走 mixed_small", "mixed_small" in r["triggers"], True)
-check_true("标题提示「小盘/微盘占优」", "小盘/微盘占优" in r["title"])
+check_true("标题提示「小盘占优」", "小盘占优" in r["title"])
 check_true("同时提示防拥挤", "拥挤" in r["title"] + r["detail"])
 
 r = decide(mk(style20=-6.0, micro20=3.0, ma60=48.0))
@@ -399,19 +421,30 @@ check("红利占优 -> 不出现「无差别」", "无差别" in r["detail"], Fa
 
 r = decide(mk(style20=-6.56, micro20=-7.90, div20=-3.2, ma60=48.0))
 check_true("小盘双弱 + 红利也弱 -> 说「无差别降风险」", "无差别" in r["detail"])
-check_true("并提示宁可留现金", "现金" in r["detail"])
+check_true("红利也弱时说明「连防御资产都被卖」", "防御资产" in r["detail"])
 
 r = decide(mk(style20=-6.56, micro20=-7.90, div20=0.92, ma60=48.0))
-check_true("红利在噪声带 -> 说「小盘单边失血」", "单边失血" in r["detail"])
+check_true("红利在噪声带 -> 明说没有证据", "没有证据" in r["detail"])
 check("噪声带不许断言「资金在转向红利」", "资金是在做" in r["detail"], False)
 check_true("噪声带要明说「没有证据」", "没有证据" in r["detail"])
 
 r = decide(mk(style20=-6.56, micro20=-7.90, div20=None, ma60=48.0))
 check_true("红利缺失 -> 坦白说无法判断", "无法判断" in r["detail"])
 
+# 移出判级后，风格缺失不再影响灯色（这正是「不把看不见当有问题」的边界：
+# 它已经不影响判级了，就不该再把整层判成数据不足）。
 r = decide(mk(style20=None, micro20=None))
-check("大小盘/微盘双缺 -> 判数据不足，不给结构建议", "data_gap" in r["triggers"], True)
-check("双缺 -> 不出现 mixed_* 分支", any(t.startswith("mixed") for t in r["triggers"]), False)
+check("风格双缺不再触发 data_gap", "data_gap" in r["triggers"], False)
+check("风格双缺时三层仍全绿", set(r["level"].values()), {"green"})
+
+r = decide(mk(style20=None, micro20=None, ma60=48.0))
+check("风格双缺 + 趋势黄灯 -> mixed_none", "mixed_none" in r["triggers"], True)
+check_true("坦白说无法判断结构", "数据缺失" in r["detail"])
+
+# 移出判级的回归：三项无论多极端都不许改灯色
+_base_lv = decide(mk())["level"]
+for _kw in ({"amt_ratio": 3.0}, {"style20": -30.0}, {"micro20": -30.0}, {"micro20": 30.0}):
+    check(f"{list(_kw)[0]} 极端值不改判级", decide(mk(**_kw))["level"], _base_lv)
 
 print()
 print("=" * 64)
@@ -503,9 +536,9 @@ print("=" * 64)
 r = decide(mk())
 check("items 项数与 n_items 必须一致（G_KEYS 与 G 对不上会静默截断）",
       len(r["items"]), r["n_items"])
-check("11 个判定项", len(r["items"]), 11)
-check("leverage 5 项 / valuation 3 项 / trend 3 项",
-      [len(ns["G_KEYS"][k]) for k in ("leverage", "valuation", "trend")], [5, 3, 3])
+check("8 个判定项", len(r["items"]), 8)
+check("leverage 4 项 / valuation 3 项 / trend 1 项",
+      [len(ns["G_KEYS"][k]) for k in ("leverage", "valuation", "trend")], [4, 3, 1])
 
 ds = ns["diff_snapshots"]
 _a = {"leverage": "yellow", "valuation": "green", "trend": "green",

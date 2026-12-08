@@ -66,7 +66,9 @@ st.set_page_config(page_title="A 股状态与杠杆情绪看板", page_icon="�
 # =========================================================
 TH = {
     # ---- L1 杠杆与情绪 ----
-    "rzyezb":      {"warn": 2.70,   "crit": 3.20},    # 融资余额/流通市值 %（p90 / 近 p99）
+    # 2016 起实测 p95 = 2.62 / p99 = 2.84（最高 3.06）。旧值 2.70/3.20 取的是
+    # 「2015 起含场外配资牛市」的分位，2016 年后流通市值扩容把它压平，3.20 从未触发过。
+    "rzyezb":      {"warn": 2.62,   "crit": 2.84},    # 融资余额/流通市值 %（p95 / p99，2016 起）
     "rzjme5":      {"warn": 560.0,  "crit": 900.0},   # 5 日累计融资净买入 亿元（加杠杆方向）
     "rzjme5_out":  {"warn": -500.0, "crit": -900.0},  # 5 日累计净流出（去杠杆/强平方向，越低越差）
     "rz_buy":      {"warn": 10.7,   "crit": 11.5},    # 融资买入额/全A成交额 %（p85 / p95）
@@ -80,7 +82,8 @@ TH = {
     "ma20":        {"warn": 55.0,   "crit": 40.0},    # 站上 MA20 占比 %
     "ma60":        {"warn": 50.0,   "crit": 35.0},
     "style20":     {"warn": -6.0,   "crit": -10.0},   # 中证1000 相对沪深300 20 日变化 %
-    # 微盘相对：两端都危险 —— 暴跌=流动性踩踏（2024-01），暴涨=拥挤（2015-05）
+    # 微盘相对：已移出判级。回测显示低端是均值回复买点（≤-13% 后中证2000 自己 +8.18%），
+    # 只有高端（≥+9%）有负超额（60 日 -1.71%），所以阈值只用来触发「拥挤」提示。
     "micro20":     {"lo_warn": -8.0, "lo_crit": -13.0, "hi_warn": 9.0, "hi_crit": 12.5},
     "amt_ratio":   {"warn": 1.25,   "crit": 1.45},    # 全A成交额 / 20 日均值（p92 / p98）
     "amt_dry":     {"warn": 0.80,   "crit": 0.70},    # 地量（p10 / p1），越低越差
@@ -103,7 +106,7 @@ LAYER_META = {
     },
     "trend": {
         "cn": "趋势与宽度", "q": "顺势还是逆向", "accent": "#10b981",
-        "labels": {"green": "趋势健康", "yellow": "结构分化", "red": "趋势转弱",
+        "labels": {"green": "趋势健康", "yellow": "广度偏弱", "red": "趋势转弱",
                    "unknown": "数据不足"},
     },
 }
@@ -413,7 +416,7 @@ def grade_low_bad(v, key: str) -> str:
 
 
 def grade_band(v, key: str) -> str:
-    """两端都差（微盘相对强度：暴跌=流动性踩踏，暴涨=拥挤）。"""
+    """两端都判（保留作通用函数；微盘相对已不再用它判级，见 TH 注释）。"""
     if v is None:
         return "unknown"
     t = TH[key]
@@ -484,16 +487,16 @@ def style_state(style20, micro20) -> str | None:
 
 
 G_KEYS = {
-    "leverage": ["rzyezb", "rz5d", "rz_buy", "amt_ratio", "dt"],
+    "leverage": ["rzyezb", "rz5d", "rz_buy", "dt"],
     "valuation": ["erp", "pe", "erp_s"],
-    "trend": ["ma20_60", "style20", "micro20"],
+    "trend": ["ma20_60"],
 }
 LEVEL_CN = {"green": "绿灯", "yellow": "黄灯", "red": "红灯", "unknown": "未知"}
 ITEM_CN = {
     "rzyezb": "两融占比", "rz5d": "两融5日净买", "rz_buy": "融资买入占比",
-    "amt_ratio": "成交额强度", "dt": "跌停家数",
+    "dt": "跌停家数",
     "erp": "沪深300 ERP", "pe": "PE 分位", "erp_s": "中证1000 ERP",
-    "ma20_60": "均线广度", "style20": "大小盘相对", "micro20": "微盘相对",
+    "ma20_60": "均线广度",
 }
 
 
@@ -587,11 +590,9 @@ def build_deltas(idx: dict, mg, M: dict) -> dict:
         if len(_j) > 21:
             _r = (_j["rzmre"] / _j["amt"] * 100).dropna()
             _put("rz_buy", delta_n(_r, 5), delta_n(_r, 20), "pp", 2, high_is_bad=True)
-    _as = M.get("amt_series")
-    if _as is not None and len(_as) > 21:
-        # 成交额是双向指标：过热才判级，但「掉到地量」同样糟糕，套单向色会标绿
-        _put("amt_ratio", delta_n(_as, 5), delta_n(_as, 20), "x", 2, high_is_bad=True, neutral=True)
-    # 跌停家数刻意不给变化量：它是「当日极值型」计数，点对点差分的噪声远大于信息。
+    # 成交额 / 大小盘 / 微盘 已移出判级（方向经不起回测），页脚也不展示变化量，
+    # 所以这里不再计算它们的 Δ —— 留着只会白跑几次 concat。
+    # 跌停家数同样不给变化量：它是「当日极值型」计数，点对点差分噪声远大于信息。
 
     # --- 估值层 ---
     _h = M.get("erp_h") or {}
@@ -609,23 +610,7 @@ def build_deltas(idx: dict, mg, M: dict) -> dict:
              "bp", 0, high_is_bad=False, eps=0.5)
 
     # --- 趋势层 ---
-    # 均线广度同样没有历史序列（要靠快照归档）
-    for key, big in (("style20", "zz1000"), ("micro20", "zz2000")):
-        try:
-            if idx.get(big) is None or idx.get("hs300") is None:
-                continue
-            _c = pd.concat([idx[big].set_index("date")["close"].astype(float).rename("a"),
-                            idx["hs300"].set_index("date")["close"].astype(float).rename("b")],
-                           axis=1, sort=True).dropna()
-            if len(_c) < 45:
-                continue
-            _rel = _c["a"] / _c["b"]
-            _ch = ((_rel / _rel.shift(20) - 1) * 100).dropna()
-            # 微盘用 band 判级（暴跌=踩踏、暴涨=拥挤），两头都坏 → 变化量取中性色
-            _put(key, delta_n(_ch, 5), delta_n(_ch, 20), "pp", 2,
-                 high_is_bad=False, neutral=(key == "micro20"))
-        except Exception:
-            continue
+    # 均线广度没有历史序列，靠快照归档（见 _hist_val_delta），不在这里算。
     return out
 
 
@@ -715,15 +700,17 @@ def decide(M: dict) -> dict:
     4) 返回 n_unknown，供 UI 显示「判定项 N/M」以及拦截「三层共振偏多」。
     """
     G = {
-        # 成交额强度放在「杠杆与情绪」而不是「趋势与宽度」：它衡量的是情绪温度，
-        # 而且和涨停家数是一对（放量 + 百股涨停才是高潮）。旧版把它画在趋势层却
-        # 从不参与判级——和「中证1000 ERP 只展示不评级」是同一类毛病。
-        # 只按「过热」方向判级：地量是情绪冰点、不是杠杆风险，由专门的分支处理。
+        # ---- 判级口径（2026-12 实证修订）----
+        # 三项被移出判级，因为回测证明它们的**方向是反的**，留在里面会给出反向指令：
+        #   · 成交额强度：放量后 20 日 +3.14%（vs 全样本 +0.30%），20 次独立事件 15 次为正。
+        #     去掉它，杠杆层「绿-红差」从 +0.30pp 升到 +1.88pp——它原本是噪音源。
+        #   · 大小盘相对：极端弱（≤-10%）后 20 日相对 +5.29%，r=-0.044，是均值回复。
+        #   · 微盘相对：≤-13% 后中证2000 自己 +8.18%（2024-02-05 那天判红，之后涨 37%）。
+        # 三者仍保留为**读数**（卡片页脚 + 行动条辅助描述），只是不再决定灯色。
         "leverage": [
             grade_high_bad(M.get("rzyezb"), "rzyezb"),
             grade_rz5d(M.get("rz_5d")),
             grade_high_bad(M.get("rz_buy"), "rz_buy"),
-            grade_high_bad(M.get("amt_ratio"), "amt_ratio"),
             grade_high_bad(M.get("dt"), "dt"),
         ],
         # 估值层按「卡片上的 3 行」聚合，而不是按原始输入个数：
@@ -735,11 +722,10 @@ def decide(M: dict) -> dict:
             worst_of(grade_low_bad((M.get("erp_s") or {}).get("erp_pct"), "erp_pct"),
                      grade_low_bad((M.get("erp_s") or {}).get("erp_pct_3y"), "erp_pct_3y")),
         ],
+        # 趋势层只剩广度：风格指标是均值回复的，用它判「趋势」方向天然相反。
         "trend": [
             worst_of(grade_low_bad(M.get("ma20"), "ma20"),
                      grade_low_bad(M.get("ma60"), "ma60")),
-            grade_low_bad(M.get("style20"), "style20"),
-            grade_band(M.get("micro20"), "micro20"),
         ],
     }
     # 逐项等级（带稳定 key），给「状态跃迁追踪」做跨期比对用。
@@ -755,6 +741,7 @@ def decide(M: dict) -> dict:
     miss_layers = [LAYER_META[k]["cn"] for k, v in G.items() if any(x == "unknown" for x in v)]
 
     dt, zt, amt = M.get("dt"), M.get("zt"), M.get("amt_ratio")
+    dd = M.get("dd250")
     rz5, rzyezb, rzbuy = M.get("rz_5d"), M.get("rzyezb"), M.get("rz_buy")
     ma20, ma60, chg20 = M.get("ma20"), M.get("ma60"), M.get("idx20_chg")
     erp_pct, pe_pct, erp_pct_3y = M.get("erp_pct"), M.get("pe_pct"), M.get("erp_pct_3y")
@@ -776,10 +763,12 @@ def decide(M: dict) -> dict:
     _amt_hot = amt is not None and amt >= TH["amt_ratio"]["crit"]
     _amt_dry = amt is not None and amt <= TH["amt_dry"]["crit"]
 
-    # 位置过滤：低位放量涨停是启动，高位才是高潮
-    if ma60 is None and chg20 is None:
-        _pos = "mid"
-    elif (ma60 is not None and ma60 >= 75) or (chg20 is not None and chg20 >= 8):
+    # 位置过滤：低位放量是启动，高位才是派发。
+    # 2026-12 回测：放量后 20 日，低位 +5.25%、中间 +5.81%、高位只有 +0.32%（60 日 -1.56%）。
+    # 所以「放量」本身不构成看空理由，必须配上位置才成立。
+    # dd（距一年高点）是最直接的「贵不贵」位置尺，比 MA60 广度更早可用。
+    if ((ma60 is not None and ma60 >= 75) or (chg20 is not None and chg20 >= 8)
+            or (dd is not None and dd >= -5)):
         _pos = "high"
     elif (ma60 is not None and ma60 < 50) or (chg20 is not None and chg20 < 2):
         _pos = "low"
@@ -861,16 +850,24 @@ def decide(M: dict) -> dict:
                       "既不是启动也不是高潮。这种位置追进去，容错率最低。")
             chips = [("不追高", "amber"), ("持仓观察", "green"), ("等回踩", "amber")]
 
-    elif _amt_hot:
-        # ---- 5. 单纯放量、涨停不集中（旧版这里没有任何分支，红灯却没动作）----
+    elif _amt_hot and _pos == "high":
+        # ---- 5. 高位放量、涨停不集中（唯一有派发风险的情形）----
+        # 旧版这里是「只要放量就喊情绪高潮」，但回测显示放量后 20 日平均 +3.14%，
+        # 20 次独立事件 15 次为正——放量本身是启动/护盘信号。只有「高位 + 放量」
+        # 这一种组合才有派发含义（高位放量后 60 日 -1.56%）。
         color = "#f59e0b"
-        trig.append("amt_hot")
-        title = "放量但涨停不集中 → 情绪升温，别追高，等量能确认"
-        detail = (f"全A成交额 {fmt(amt, 'x')} 20 日均值，但涨停只有 "
-                  f"{zt if zt is not None else '—'} 家（高潮门槛 {TH['zt']['hot']} 家）。"
-                  "放量而不普涨，多半是权重股或题材单点发力，追进去容易买在扩散之前。"
-                  "看接下来两天涨停家数能不能跟上——跟不上就是量能透支。")
-        chips = [("不追高", "amber"), ("持仓观察", "green"), ("等量能确认", "amber")]
+        trig.append("amt_hot_high")
+        _where = []
+        if dd is not None:
+            _where.append(f"距一年高点 {fmt(dd, '%', 1, True)}")
+        if ma60 is not None:
+            _where.append(f"MA60 广度 {fmt(ma60, '%', 1)}")
+        title = "高位放量 → 情绪过热，兑现部分浮盈、别再追高"
+        detail = (f"全A成交额 {fmt(amt, 'x')} 20 日均值，且{'、'.join(_where) or '位置偏高'}——"
+                  f"这是「高位 + 放量」的组合。涨停只有 {zt if zt is not None else '—'} 家"
+                  f"（高潮门槛 {TH['zt']['hot']} 家），说明量能不是普涨带来的，"
+                  "更像权重或题材单点发力。历史同类情形后 60 日偏负，兑现一部分比追高划算。")
+        chips = [("部分兑现", "amber"), ("不追高", "red"), ("留底仓", "green")]
 
     elif level["valuation"] == "red":
         # ---- 6. 赔率偏薄 ----
@@ -891,33 +888,31 @@ def decide(M: dict) -> dict:
         chips = [("禁加杠杆", "red"), ("只做T不加仓", "amber"), ("留现金", "amber")]
 
     elif level["trend"] == "red":
-        # ---- 7. 趋势转弱（按真实触发源写文案）----
+        # ---- 7. 趋势转弱（趋势层现在只有广度一项判级）----
         color = "#ef4444"
         trig.append("trend_red")
         _why = []
         if ma60 is not None and ma60 <= TH["ma60"]["crit"]:
             _why.append(f"MA60 广度 {fmt(ma60, '%', 1)}（红线 {TH['ma60']['crit']:.0f}%）")
         if ma20 is not None and ma20 <= TH["ma20"]["crit"]:
-            _why.append(f"MA20 广度 {fmt(ma20, '%', 1)}")
-        if M.get("style20") is not None and M["style20"] <= TH["style20"]["crit"]:
-            _why.append(f"小盘 20 日跑输大盘 {fmt(M['style20'], '%', 1, True)}")
-        if M.get("micro20") is not None and (
-                M["micro20"] <= TH["micro20"]["lo_crit"] or M["micro20"] >= TH["micro20"]["hi_crit"]):
-            _why.append(f"微盘 20 日 {fmt(M['micro20'], '%', 1, True)}（流动性踩踏 / 拥挤）")
+            _why.append(f"MA20 广度 {fmt(ma20, '%', 1)}（红线 {TH['ma20']['crit']:.0f}%）")
         title = "趋势转弱 → 降仓位、停逆向低吸，等广度回到 40% 以上"
-        detail = ("；".join(_why) if _why else "趋势指标越线") + \
+        detail = ("；".join(_why) if _why else "广度越线") + \
                  "。A 股广度破位后通常还有二次探底，别用「跌多了」当买入理由。"
         chips = [("降仓位", "red"), ("停低吸", "red"), ("等广度修复", "amber")]
 
     elif _amt_dry:
         # ---- 8. 地量 ----
-        color = "#3b82f6"
+        # 旧版说「别加仓、等方向选择」，但回测显示地量之后 20 日 +1.47%、60 日 +5.22%，
+        # 都高于全样本（+0.29% / +1.04%）。地量是下跌末端特征，不是风险信号。
+        color = "#10b981"
         trig.append("amt_dry")
-        title = "地量变盘 → 缩量阴跌里别加仓，等地量后的方向选择"
+        title = "地量区域 → 历史上这是底部区域，可分批建仓、不必割肉"
         detail = (f"全A成交额只有 20 日均值的 {fmt(amt, 'x')}（地量线 {TH['amt_dry']['crit']:.2f}x）。"
-                  "A 股缩量到这种程度，往往在 3–5 个交易日内选择方向；"
-                  "方向未明前加仓等于赌，但也不必在此时割肉——地量本身是多空都衰竭。")
-        chips = [("不加仓", "amber"), ("不止损", "green"), ("等放量选方向", "amber")]
+                  "回测 2016 年以来：地量之后 20 日平均 +1.47%、60 日 +5.22%，"
+                  "均高于全样本（+0.29% / +1.04%）。地量是多空双向衰竭，常出现在下跌末端。"
+                  "但别一把梭——缩量阴跌可以拖很久，分批建、等放量确认方向。")
+        chips = [("可分批建仓", "green"), ("不必割肉", "green"), ("别一把梭", "amber")]
 
     elif n_unknown >= 1 and all(v == "unknown" for v in level.values()):
         # ---- 9. 核心数据全缺 ----
@@ -947,65 +942,76 @@ def decide(M: dict) -> dict:
         chips = [("可加仓", "green"), ("持股待涨", "green"), ("融资克制", "amber")]
 
     else:
-        # ---- 12. 结构分化：直接说「重哪个结构」，不留行话 ----
-        # 旧版这里写「重结构轻指数」，等于把翻译工作丢给读者。现在按大小盘/微盘的
-        # 20 日相对强度给出具体方向，并说明它是「少亏」还是「进攻」。
+        # ---- 12. 结构分化：按「极端程度」给方向，而不是一律喊减配 ----
+        # 2026-12 实证修订：风格指标是均值回复的（style20 与后续相对变化 r=-0.044，
+        # micro20 r=-0.067）。极端弱之后反弹：style20≤-10% → 后续 20 日相对 +5.29%；
+        # micro20≤-13% → 中证2000 自己 +8.18%（2024-02-05 判「踩踏」那天，之后涨 37%）。
+        # 所以「减配小盘/微盘」是在底部卖出——旧文案方向错了。
+        # 唯一有负超额的一端是「微盘拥挤」（≥+9% 后 60 日 -1.71%）。
         color = "#3b82f6"
         trig.append("mixed")
         _s, _m, _dv = M.get("style20"), M.get("micro20"), M.get("div20")
         _st = style_state(_s, _m)
         _ds = div_state(_dv)
         trig.append(f"mixed_{_st or 'none'}")
-        _s_txt = fmt(_s, "%", 1, True)
-        _m_txt = fmt(_m, "%", 1, True)
-        _d_txt = fmt(_dv, "%", 1, True)
-        if _st == "large":
-            title = "结构分化 → 减配小盘/微盘，大盘权重相对占优，仓位不动"
-            if _ds == "strong":
-                _flow = (f"红利同时跑赢沪深300 {_d_txt}，资金是在做<b>防御性切换</b>"
-                         "（从高波动小盘搬到低波动红利），不是普涨行情。")
-                _tail = "所以减配小盘是「少亏」，进攻方向要等红利也开始跑输时才出现。"
-            elif _ds == "weak":
-                _flow = (f"但红利也在跑输沪深300 {_d_txt}——这不是防御性切换，"
-                         "而是<b>连防御资产都在被卖</b>，属于无差别降风险。")
-                _tail = "这种组合比单纯的大小盘分化更差：减配小盘之后也没有安全的替代品，"
-                _tail += "宁可留现金，别急着换到红利去接。"
-            elif _ds == "flat":
-                _flow = (f"红利只是微幅抗跌（相对沪深300 {_d_txt}，落在 ±"
-                         f"{TH['div20']['band']:.1f}% 的噪声带内），"
-                         "没有证据表明资金在主动转向红利。")
-                _tail = ("所以这更像<b>小盘单边失血</b>，而不是资金找到新方向；"
-                         "减配小盘是「少亏」，但别把红利当成接力棒去追。")
-            else:
-                _flow = "红利数据缺失，无法判断资金是转向防御还是无差别抛售。"
-                _tail = "所以减配小盘是「少亏」，不是「找进攻方向」。"
-            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}。"
-                      f"{_flow}MA60 广度只有 {fmt(ma60, '%', 1)}，扩散度有限。{_tail}")
-            chips = [("减配小盘/微盘", "amber"), ("大盘权重占优", "green"), ("仓位不动", "green")]
-            if _ds == "weak":
-                chips = [("减配小盘/微盘", "amber"), ("红利也在跌", "red"), ("宁可留现金", "amber")]
+        _s_txt, _m_txt, _d_txt = fmt(_s, "%", 1, True), fmt(_m, "%", 1, True), fmt(_dv, "%", 1, True)
+        _weak = ((_s is not None and _s <= TH["style20"]["crit"])
+                 or (_m is not None and _m <= TH["micro20"]["lo_crit"]))
+        _crowded = (_m is not None and _m >= TH["micro20"]["hi_warn"])
+
+        _flow = {
+            "strong": f"红利同时跑赢沪深300 {_d_txt}，资金在做防御性切换（高波动小盘 → 低波动红利）。",
+            "weak": f"红利也在跑输沪深300 {_d_txt}，连防御资产都被卖，属于无差别降风险。",
+            "flat": (f"红利相对沪深300 {_d_txt}，落在 ±{TH['div20']['band']:.1f}% 噪声带内，"
+                     "没有证据表明资金在主动转向红利。"),
+        }.get(_ds, "红利数据缺失，无法判断资金去向。")
+
+        if _crowded:
+            title = "微盘拥挤 → 防回撤，别在微盘上再加仓"
+            detail = (f"微盘（中证2000）近 20 日相对沪深300 {_m_txt}，已进入拥挤区"
+                      f"（≥{TH['micro20']['hi_warn']:.0f}%）；小盘（中证1000）{_s_txt}。{_flow}"
+                      "回测 2016 年以来：微盘相对强度 ≥+9% 之后 60 日平均 -1.71%"
+                      "（全样本 +1.04%）——这是风格指标里唯一有负超额的一端。"
+                      "所以这里该做的是把微盘浮盈落一部分、别追最后一段，而不是继续加。")
+            chips = [("微盘拥挤", "amber"), ("落袋一部分", "amber"), ("别加仓", "red")]
+
+        elif _weak:
+            title = "小盘已过度跑输 → 别追跌，历史上这是均值回复区"
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}，"
+                      f"已进入极端区（小盘 ≤{TH['style20']['crit']:.0f}% 或微盘 ≤"
+                      f"{TH['micro20']['lo_crit']:.0f}%）。{_flow}"
+                      "回测 2016 年以来：这种位置之后 20 日，小盘相对强度平均反弹 +5.29%、"
+                      "微盘自己平均 +8.18%。2024-02-05 那次判「流动性踩踏」，之后中证2000 涨了 37%。"
+                      "所以这里不是「减配」的位置——追跌才是风险；要减也等反弹回中性区再减。")
+            chips = [("不追跌", "green"), ("等反弹再减", "amber"), ("仓位不动", "green")]
+
         elif _st == "small":
-            title = "结构分化 → 小盘/微盘占优，但别在拥挤处加仓"
-            _flow = (f"红利相对沪深300 {_d_txt}，" +
-                     ("资金明显在从红利搬向小盘，风险偏好在抬升。"
-                      if _ds == "weak" else
-                      "红利没有明显失血，说明这还不是一轮全面的风险偏好抬升。"
-                      if _ds == "flat" else
-                      "但红利同时跑赢，小盘与红利一起强、只有大盘权重弱，结构很拧巴。"))
-            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}。"
-                      f"{_flow}MA60 广度只有 {fmt(ma60, '%', 1)}，扩散度有限——"
-                      "小盘占优却不普涨，说明是存量资金在窄赛道里挤，别在已经涨上去的位置加仓。")
+            title = "结构分化 → 小盘占优，但别在拥挤处加仓"
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}。{_flow}"
+                      f"MA60 广度 {fmt(ma60, '%', 1)}，扩散度有限——小盘占优却不普涨，"
+                      "说明是存量资金在窄赛道里挤。可以持有，但别在已经涨上去的位置加仓。")
             chips = [("小盘占优", "green"), ("防拥挤", "amber"), ("仓位不动", "green")]
+
+        elif _st == "large":
+            title = "结构分化 → 小盘偏弱但未到极端，仓位不动、不追跌也不抢反弹"
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}。{_flow}"
+                      f"两者都跑输但都还没进极端区（小盘 ≤{TH['style20']['crit']:.0f}%、"
+                      f"微盘 ≤{TH['micro20']['lo_crit']:.0f}% 才算）。"
+                      "这个位置最难受：趋势上小盘在失血，但赔率上还没到均值回复的甜点。"
+                      "所以既不该追跌减配，也不该抢反弹——等它走到极端再说。")
+            chips = [("不追跌", "green"), ("不抢反弹", "amber"), ("仓位不动", "green")]
+
         elif _st == "mixed":
             title = "结构分化 → 大小盘无一致方向，别押单一风格，仓位不动"
             detail = (f"小盘 {_s_txt}、微盘 {_m_txt}，方向不一致——风格轮动正在进行中，"
                       "这时候押单一风格等于猜轮动节奏。等两者同向再调结构。")
             chips = [("中性仓位", "amber"), ("不押单一风格", "amber"), ("等方向一致", "amber")]
+
         else:
-            title = "结构分化 → 维持中性仓位，重结构轻指数，别用杠杆赌方向"
-            detail = ("大小盘/微盘相对强度数据缺失，无法判断该重哪个结构；"
+            title = "结构分化 → 维持中性仓位，别用杠杆赌方向"
+            detail = ("大小盘/微盘相对强度数据缺失，无法判断结构；"
                       "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最紧迫的那条线。")
-            chips = [("中性仓位", "amber"), ("重结构", "green"), ("轻指数", "amber")]
+            chips = [("中性仓位", "amber"), ("等数据补齐", "amber"), ("别加杠杆", "amber")]
 
     # ---- 黄灯不触发强制动作，但必须被看见 ----
     if level["leverage"] == "yellow":
@@ -1201,6 +1207,18 @@ def compute_metrics(idx: dict, y10_df, mg, snap: dict) -> dict:
         if len(c) > 21:
             idx20_chg = float((c.iloc[-1] / c.iloc[-21] - 1) * 100)
 
+    # --- 5.65 距一年高点：判断放量发生在什么位置 ---
+    # 回测结论：放量在低位/中间（距高点 < -5%）之后 20 日 +5.25%/+5.81%，
+    # 在高位（> -5%）只有 +0.32%、60 日 -1.56%。所以「放量」本身不能判方向，
+    # 必须配上位置。用沪深300 而不是全A：全A 指数受新股纳入影响，高点会漂移。
+    dd250 = None
+    try:
+        _px = idx["hs300"].set_index("date")["close"].astype(float)
+        if len(_px) >= 60:
+            dd250 = float((_px.iloc[-1] / _px.tail(250).max() - 1) * 100)
+    except Exception:
+        dd250 = None
+
     # --- 5.7 融资买入额 ÷ 全A成交额（流量温度计）---
     rz_buy = rz_buy_pct = rz_buy_asof = None
     if mg is not None and not mg.empty and "rzmre" in mg.columns and amt_yi is not None:
@@ -1221,7 +1239,7 @@ def compute_metrics(idx: dict, y10_df, mg, snap: dict) -> dict:
         "rz_5d": mg_v["rz_5d"] if mg_v else None,
         "rz_buy": rz_buy, "rz_buy_pct": rz_buy_pct,
         "zt": zt, "dt": dt,
-        "amt_ratio": amt_ratio, "amt_pct": amt_pct,
+        "amt_ratio": amt_ratio, "amt_pct": amt_pct, "dd250": dd250,
         "erp": erp_h["erp"] if erp_h else None,
         "erp_pct": erp_h["erp_pct"] if erp_h else None,
         "erp_pct_3y": erp_h["erp_pct_3y"] if erp_h else None,
@@ -1241,7 +1259,7 @@ def compute_metrics(idx: dict, y10_df, mg, snap: dict) -> dict:
         "ma20": ma20, "ma60": ma60,
         "style20": style20, "micro20": micro20, "div20": div20,
         "amt_ratio": amt_ratio, "amt_series": amt_series, "amt_yi": amt_yi,
-        "amt_pct": amt_pct,
+        "amt_pct": amt_pct, "dd250": dd250,
         "rz_buy": rz_buy, "rz_buy_pct": rz_buy_pct, "rz_buy_asof": rz_buy_asof,
         "M": M,
     }
@@ -1250,12 +1268,12 @@ def compute_metrics(idx: dict, y10_df, mg, snap: dict) -> dict:
 _M = compute_metrics(idx, y10_df, mg, snap)
 (erp_h, erp_s, y10_shown, y10_asof, erp_gap_bp,
  mg_v, zt, dt, lim, br, ma20, ma60, style20, micro20, div20,
- amt_ratio, amt_series, amt_yi, amt_pct,
+ amt_ratio, amt_series, amt_yi, amt_pct, dd250,
  rz_buy, rz_buy_pct, rz_buy_asof, M) = (
     _M["erp_h"], _M["erp_s"], _M["y10_shown"], _M["y10_asof"], _M["erp_gap_bp"],
     _M["mg_v"], _M["zt"], _M["dt"], _M["lim"], _M["br"], _M["ma20"], _M["ma60"],
     _M["style20"], _M["micro20"], _M["div20"],
-    _M["amt_ratio"], _M["amt_series"], _M["amt_yi"], _M["amt_pct"],
+    _M["amt_ratio"], _M["amt_series"], _M["amt_yi"], _M["amt_pct"], _M["dd250"],
     _M["rz_buy"], _M["rz_buy_pct"], _M["rz_buy_asof"], _M["M"])
 
 DEC = decide(M)
@@ -1725,13 +1743,6 @@ def render_layer(key: str) -> str:
                       (f"融资买入额 ÷ 全A成交额 · {_pct_s(rz_buy_pct)}"
                        + (f" · as-of {str(rz_buy_asof)[5:]}" if rz_buy_asof else "")),
                       grade_high_bad(rz_buy, "rz_buy")))
-        _amt_state = ("过热" if (amt_ratio is not None and amt_ratio >= TH["amt_ratio"]["warn"])
-                      else ("地量" if (amt_ratio is not None and amt_ratio <= TH["amt_dry"]["warn"])
-                            else "正常"))
-        items.append(("amt_ratio", "成交额强度", fmt(amt_ratio, "x"),
-                      f"全A成交额 {fmt(amt_yi, ' 亿', 0)} · {_pct_s(amt_pct)} · {_amt_state}"
-                      "（地量只提示、不判级）",
-                      grade_high_bad(amt_ratio, "amt_ratio")))
         items.append(("dt", "涨停 / 跌停", f"{zt if zt is not None else '—'} / {dt if dt is not None else '—'}",
                       f"涨停≥{TH['zt']['hot']} 亢奋 · 跌停≥{TH['dt']['crit']} 恐慌",
                       grade_high_bad(dt, "dt")))
@@ -1758,16 +1769,12 @@ def render_layer(key: str) -> str:
         else:
             items.append(("erp_s", "中证1000 ERP", "—", "数据缺失", "unknown"))
     else:
+        # 趋势层只有广度参与判级。风格指标（大小盘/微盘相对）是均值回复的，
+        # 拿它判「趋势」方向天然相反，已降级为页脚读数。
         items.append(("ma20_60", "均线广度",
                       f"{fmt(ma20, '%', 1)} / {fmt(ma60, '%', 1)}",
                       f"MA20 / MA60 · 样本 {br.get('valid60', '—')} 只 · as-of {br.get('as_of', '—')}",
                       worst_of(grade_low_bad(ma20, "ma20"), grade_low_bad(ma60, "ma60"))))
-        items.append(("style20", "大小盘相对", fmt(style20, "%", 2, True),
-                      "中证1000 ÷ 沪深300 · 20 日变化",
-                      grade_low_bad(style20, "style20")))
-        items.append(("micro20", "微盘相对", fmt(micro20, "%", 2, True),
-                      "中证2000 ÷ 沪深300 · 20 日变化（暴跌=踩踏 / 暴涨=拥挤）",
-                      grade_band(micro20, "micro20")))
 
     rows = ""
     for _k, name, val, note, ilv in items:
@@ -1799,19 +1806,48 @@ def render_layer(key: str) -> str:
                  f'<span class="li-val">{val}</span></div>'
                  f'<div class="li-note">{note}</div>{_dline}</div>')
 
-    # 红利相对强度：只做「风格读数」，不进红黄绿，所以单独放在卡片页脚而不是当成一行判定项
-    # （进了判级就会和广度重复计分：红利强的成因本来就是市场弱）。
+    # ---- 页脚读数：不进红黄绿，只做展示 ----
+    # 三处都有一条共同理由：它们的「方向」经不起回测检验，进判级会给出反向指令。
     foot = ""
-    if key == "trend":
+    _FOOT_CSS = ('padding-left:0;margin-top:9px;border-top:1px solid rgba(148,163,184,.08);'
+                 'padding-top:7px;')
+
+    if key == "leverage":
+        # 成交额：放量后 20 日 +3.14%（20 次事件 15 次为正），地量后 60 日 +5.22%，
+        # 都高于全样本。所以它只能描述「情绪温度」，不能判方向。
+        _astate = ("高位放量" if (amt_ratio is not None and amt_ratio >= TH["amt_ratio"]["crit"]
+                                  and dd250 is not None and dd250 >= -5)
+                   else ("放量" if (amt_ratio is not None and amt_ratio >= TH["amt_ratio"]["crit"])
+                         else ("地量" if (amt_ratio is not None and amt_ratio <= TH["amt_dry"]["crit"])
+                               else "正常")))
+        _ac = {"高位放量": "#f59e0b", "放量": "#94a3b8",
+               "地量": "#10b981", "正常": "#94a3b8"}[_astate]
+        foot = (f'<div class="li-note" style="{_FOOT_CSS}">'
+                f'成交额强度 <b style="color:{_ac};">{fmt(amt_ratio, "x")}</b> · {_astate}'
+                f' · 全A {fmt(amt_yi, " 亿", 0)} · {_pct_s(amt_pct)}'
+                + (f' · 距一年高点 {fmt(dd250, "%", 1, True)}' if dd250 is not None else "")
+                + ' <span class="lb">｜情绪读数，不判红黄绿</span></div>')
+
+    elif key == "trend":
+        # 风格 + 红利：两个都是均值回复/结果型指标，一并放在页脚。
         _ds = div_state(div20)
         _dtxt = fmt(div20, "%", 2, True)
         _dlabel = {"strong": "红利占优（防御）", "weak": "红利跑输（进攻）",
                    "flat": "噪声带内"}.get(_ds, "数据缺失")
         _dc = {"strong": "#f59e0b", "weak": "#10b981", "flat": "#94a3b8"}.get(_ds, "#64748b")
-        foot = (f'<div class="li-note" style="padding-left:0;margin-top:9px;'
-                f'border-top:1px solid rgba(148,163,184,.08);padding-top:7px;">'
+        _weak = ((style20 is not None and style20 <= TH["style20"]["crit"])
+                 or (micro20 is not None and micro20 <= TH["micro20"]["lo_crit"]))
+        _crowd = micro20 is not None and micro20 >= TH["micro20"]["hi_warn"]
+        _slabel = ("微盘拥挤" if _crowd else
+                   ("小盘极端弱·均值回复区" if _weak else "风格读数"))
+        _sc = "#f59e0b" if (_crowd or _weak) else "#94a3b8"
+        foot = (f'<div class="li-note" style="{_FOOT_CSS}">'
+                f'小盘 <b style="color:{_sc};">{fmt(style20, "%", 2, True)}</b>'
+                f' · 微盘 <b style="color:{_sc};">{fmt(micro20, "%", 2, True)}</b>'
+                f' · {_slabel}<br>'
                 f'红利相对沪深300（20日）<b style="color:{_dc};">{_dtxt}</b> · {_dlabel}'
-                f' · 风格读数，不判红黄绿（±{TH["div20"]["band"]:.1f}% 内只算噪声）</div>')
+                f' <span class="lb">｜风格读数，不判红黄绿'
+                f'（红利 ±{TH["div20"]["band"]:.1f}% 内只算噪声）</span></div>')
 
     return (f'<div class="layer-card" style="--acc:{meta["accent"]};">'
             f'<div class="lay-name">{meta["cn"]}</div>'
