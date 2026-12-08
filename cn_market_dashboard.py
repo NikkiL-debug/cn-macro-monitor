@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 import cn_data as D
@@ -1668,14 +1669,14 @@ st.markdown(
 # 注意：**分位线与阈值仍按 2016 起全历史算**（与卡片上的分位口径一致），这里只截显示区间。
 PLOT_START = date(2019, 1, 1)
 
-_LAYOUT = dict(
+_COMMON = dict(
     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
     font=dict(color="#94a3b8", size=11),
-    margin=dict(l=8, r=8, t=34, b=8), height=290,
-    xaxis=dict(gridcolor="rgba(148,163,184,.10)", zeroline=False),
-    yaxis=dict(gridcolor="rgba(148,163,184,.10)", zeroline=False),
+    margin=dict(l=8, r=8, t=34, b=8),
     legend=dict(orientation="h", y=1.12, x=0, font=dict(size=10)),
 )
+_GRID = dict(gridcolor="rgba(148,163,184,.10)", zeroline=False)
+_LAYOUT = dict(**_COMMON, height=290, xaxis=_GRID, yaxis=_GRID)
 
 
 def _clip(sr):
@@ -1791,22 +1792,25 @@ with c4:
         s_all = erp_h["series"]
         q20 = float(s_all.quantile(0.2))          # 全历史 20 分位，不随显示窗口变化
         s = _clip(s_all)
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=s.index, y=s.values, mode="lines", name="ERP（左轴）",
-                                 line=dict(color="#60a5fa", width=1.6)))
-        # 0% 那条红线自 2016 年以来从没被碰到过（p10 也有 +3.08%），画上去只是装饰，删掉。
-        fig.add_hline(y=q20, line=dict(color="#f59e0b", width=0.8, dash="dot"))
-        # 右轴放 PE：ERP = 100÷PE − 10Y，只看 ERP 分不清"便宜"是 PE 低给的还是利率低给的。
-        # 两条线一起看才拆得开——PE 也在中位而 ERP 高分位，就是利率给的便宜。
         _pe = _clip(erp_h["series_pe"])
-        fig.add_trace(go.Scatter(x=_pe.index, y=_pe.values, mode="lines", name="PE（右轴）",
-                                 line=dict(color="#94a3b8", width=1.1, dash="dot"),
-                                 yaxis="y2"))
-        fig.update_layout(title=dict(text=f"④ 沪深300 ERP 与 PE（10Y 国债 {y10_shown:.2f}%）",
-                                     font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
-        fig.update_yaxes(ticksuffix="%")
-        fig.update_layout(yaxis2=dict(overlaying="y", side="right", showgrid=False,
-                                      ticksuffix="x", tickfont=dict(color="#94a3b8", size=10)))
+        # 上下两行、各自独立纵轴，**共用 x 轴**。
+        # 之前是"左轴 ERP + 右轴 PE"叠在一张图里，结果 PE 线（13.1 倍）和 ERP 20 分位线
+        # （3.71%）在像素上几乎同高（31.7% vs 33.5% 处），用户会读成"PE 正好落在橙线上，
+        # 印证 PE 在中位"——纯属两套刻度缩放后的巧合，两条线之间没有任何数值关系。
+        # 双轴图这种误读几乎无法靠标注避免，所以干脆拆成两行。
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                            vertical_spacing=0.10, row_heights=[0.62, 0.38])
+        fig.add_trace(go.Scatter(x=s.index, y=s.values, mode="lines", name="ERP（上行，%）",
+                                 line=dict(color="#60a5fa", width=1.6)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=_pe.index, y=_pe.values, mode="lines", name="PE（下行，倍）",
+                                 line=dict(color="#94a3b8", width=1.2)), row=2, col=1)
+        fig.add_hline(y=q20, line=dict(color="#f59e0b", width=0.8, dash="dot"), row=1, col=1)
+        fig.update_layout(**_COMMON, height=330,
+                          title=dict(text=f"④ 沪深300 ERP 与 PE（10Y 国债 {y10_shown:.2f}%）",
+                                     font=dict(size=12, color="#e2e8f0")))
+        fig.update_xaxes(**_GRID)
+        fig.update_yaxes(**_GRID, ticksuffix="%", row=1, col=1)
+        fig.update_yaxes(**_GRID, ticksuffix="x", row=2, col=1)
         st.plotly_chart(_fix_axis(fig), width="stretch", config={"displayModeBar": False})
         _rate_gap = erp_h["erp"] - erp_h["erp_at_med_y10"]
         st.caption(
@@ -1820,8 +1824,12 @@ with c4:
             f"**为什么高 ERP 不算真便宜**：这 {erp_h['erp']:.2f} 个点里有 {_rate_gap:.2f} 个点"
             f"是 10Y {y10_shown:.2f}% 低于中位 {erp_h['y10_med']:.2f}% 给的；"
             f"若利率回到中位、PE 不变，ERP 只有 {erp_h['erp_at_med_y10']:+.2f}%"
-            f"（约 {_pct_s(erp_h['erp_pct_at_med_y10'])}）。灰点线是 PE（右轴）："
-            "PE 在中位而 ERP 高分位 = 便宜是利率给的，不是盈利变好；"
+            f"（约 {_pct_s(erp_h['erp_pct_at_med_y10'])}）。"
+            f"**上下两行各有纵轴，别横向比高低**：橙点线换算成 PE 是 "
+            f"{100 / (q20 + y10_shown):.1f} 倍（PE = 100 ÷ (ERP + 10Y)），"
+            f"已高于 2016 年以来 PE 最高 19.09 —— 利率越低，这条线对应的 PE 越高，"
+            "所以它在低利率环境里几乎不可能被触发。"
+            "下行 PE 才是判断贵贱的主指标；ERP 只回答相对债券划不划算。"
             "只有 ERP 高分位 **且** PE 低分位，才是真便宜。")
     else:
         st.info("ERP 数据不足（指数 PE 或国债收益率缺失）。")
