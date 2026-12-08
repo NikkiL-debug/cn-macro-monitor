@@ -35,6 +35,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import json
+
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -304,6 +306,22 @@ details.more > summary::-webkit-details-marker { display:none; }
 .rt-bar.close { background:rgba(59,130,246,.06); border-color:rgba(59,130,246,.30);
     border-left-color:#3b82f6; }
 .rt-bar.close .rt-tag { background:rgba(59,130,246,.22); color:#93c5fd; }
+.trans-bar {
+    display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+    background:rgba(15,23,42,.55); border:1px solid rgba(148,163,184,.20);
+    border-left:3px solid var(--tr-color,#64748b); border-radius:9px;
+    padding:7px 13px; margin:0 0 10px 0; font-size:.78rem; color:#e2e8f0;
+}
+.trans-bar.jump { background:rgba(245,158,11,.10); border-color:rgba(245,158,11,.42); }
+.trans-tag {
+    display:inline-block; font-size:.66rem; font-weight:800; letter-spacing:.05em;
+    padding:1px 7px; border-radius:4px; margin-right:8px;
+    background:rgba(148,163,184,.22); color:#e2e8f0;
+}
+.trans-tag.hot { background:rgba(239,68,68,.24); color:#fca5a5; }
+.trans-tag.good { background:rgba(16,185,129,.22); color:#6ee7b7; }
+.trans-tag.warn { background:rgba(245,158,11,.24); color:#fcd34d; }
+.trans-meta { font-size:.70rem; color:#94a3b8; white-space:nowrap; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -459,6 +477,77 @@ def style_state(style20, micro20) -> str | None:
     return "mixed"
 
 
+G_KEYS = {
+    "leverage": ["rzyezb", "rz5d", "rz_buy", "amt_ratio", "dt"],
+    "valuation": ["erp", "pe", "erp_s"],
+    "trend": ["ma20_60", "style20", "micro20"],
+}
+LEVEL_CN = {"green": "绿灯", "yellow": "黄灯", "red": "红灯", "unknown": "未知"}
+ITEM_CN = {
+    "rzyezb": "两融占比", "rz5d": "两融5日净买", "rz_buy": "融资买入占比",
+    "amt_ratio": "成交额强度", "dt": "跌停家数",
+    "erp": "沪深300 ERP", "pe": "PE 分位", "erp_s": "中证1000 ERP",
+    "ma20_60": "均线广度", "style20": "大小盘相对", "micro20": "微盘相对",
+}
+
+
+def diff_snapshots(prev: dict, cur: dict) -> dict:
+    """比较两期状态快照：层跃迁 + 细项跃迁，并给出最差方向。"""
+    layer_changes, item_changes, jump_map = [], [], []
+    worst = "info"
+    for lk in ("leverage", "valuation", "trend"):
+        p_lv, c_lv = prev.get(lk), cur.get(lk)
+        if p_lv != c_lv and p_lv in LEVEL_RANK and c_lv in LEVEL_RANK:
+            d = "worse" if LEVEL_RANK[c_lv] < LEVEL_RANK[p_lv] else "better"
+            layer_changes.append({"key": lk, "dir": d,
+                                  "txt": f"{LAYER_META[lk]['cn']} {LEVEL_CN[p_lv]}→{LEVEL_CN[c_lv]}"})
+            jump_map.append({"key": lk, "txt": f"{LEVEL_CN[p_lv]}→{LEVEL_CN[c_lv]}", "dir": d})
+            if d == "worse":
+                worst = "worse"
+            elif worst != "worse":
+                worst = "better"
+    p_it = prev.get("items") or {}
+    c_it = cur.get("items") or {}
+    for ik, label in ITEM_CN.items():
+        p_lv, c_lv = p_it.get(ik), c_it.get(ik)
+        if p_lv != c_lv and p_lv in LEVEL_RANK and c_lv in LEVEL_RANK:
+            d = "worse" if LEVEL_RANK[c_lv] < LEVEL_RANK[p_lv] else "better"
+            item_changes.append({"key": ik, "dir": d,
+                                 "txt": f"{label} {LEVEL_CN[p_lv]}→{LEVEL_CN[c_lv]}"})
+            if d == "worse":
+                worst = "worse"
+            elif worst != "worse":
+                worst = "better"
+    return {"has_change": bool(layer_changes or item_changes),
+            "layer_changes": layer_changes, "item_changes": item_changes,
+            "layer_jump_map": jump_map, "dir": worst}
+
+
+def detect_state_transitions(history: list, ref_date) -> dict:
+    """在历史状态序列里找「最近一次变化」，而不是只看今天是不是红的。
+
+    三层灯常亮时人会麻木；这个条只回答两件事：最近一次跃迁发生在哪天、
+    从那之后稳了多久。
+    """
+    clean = sorted([h for h in history if isinstance(h, dict) and h.get("date")],
+                   key=lambda x: str(x["date"]))
+    if not clean:
+        return {"status": "empty", "last": None, "history_len": 0}
+    for i in range(len(clean) - 1, 0, -1):
+        d = diff_snapshots(clean[i - 1], clean[i])
+        if d["has_change"]:
+            try:
+                days = max(0, (ref_date - date.fromisoformat(str(clean[i]["date"]))).days)
+            except Exception:
+                days = None
+            return {"status": "latest" if i == len(clean) - 1 else "past",
+                    "last": {"date": str(clean[i]["date"]), "days_ago": days, **d},
+                    "history_len": len(clean)}
+    return {"status": "stable",
+            "last": {"since": str(clean[0]["date"]), "latest": str(clean[-1]["date"])},
+            "history_len": len(clean)}
+
+
 def decide(M: dict) -> dict:
     """把指标翻译成「三层级别 + 一条可执行动作」。纯函数，不读任何全局状态。
 
@@ -498,6 +587,11 @@ def decide(M: dict) -> dict:
             grade_band(M.get("micro20"), "micro20"),
         ],
     }
+    # 逐项等级（带稳定 key），给「状态跃迁追踪」做跨期比对用。
+    # key 顺序必须与上面 G 里各层的表达式顺序严格一致——用 zip 而不是重算一遍，
+    # 免得将来改了 G 却忘了同步这里的映射。
+    _items = {k: lv for _lk, _lvs in G.items()
+              for k, lv in zip(G_KEYS[_lk], _lvs)}
     level = {k: worst_of(*v) for k, v in G.items()}
     n_unknown = sum(1 for v in G.values() for x in v if x == "unknown")
     n_items = sum(len(v) for v in G.values())
@@ -794,7 +888,7 @@ def decide(M: dict) -> dict:
     return {
         "level": level, "color": color, "title": title, "detail": detail,
         "chips": chips, "triggers": trig, "cautions": cautions,
-        "n_unknown": n_unknown, "n_items": n_items,
+        "n_unknown": n_unknown, "n_items": n_items, "items": _items,
         "miss_layers": miss_layers, "position": _pos,
     }
 
@@ -805,110 +899,6 @@ def decide(M: dict) -> dict:
 data = load_data()
 snap = data["snap"]
 idx, y10_df, mg = data["idx"], data["y10"], data["margin"]
-
-# --- 5.1 ERP（沪深300 / 中证1000）---
-erp_info = {}
-for key in ("hs300", "zz1000"):
-    df = idx.get(key)
-    if df is None or y10_df is None or df.empty or y10_df.empty:
-        erp_info[key] = None
-        continue
-    j = pd.concat([df.set_index("date")[["close", "pe"]].astype(float),
-                   y10_df.set_index("date")[["y10"]].astype(float)],
-                  axis=1, sort=False).dropna(subset=["pe", "y10"])
-    j = j[j["pe"] > 0].sort_index()
-    if j.empty:
-        erp_info[key] = None
-        continue
-    j["erp"] = 100 / j["pe"] - j["y10"]
-    cur = j.iloc[-1]
-    s3 = j["erp"].tail(750)                     # 近 3 年（约 750 个交易日）
-    _y10_med = float(j["y10"].median())
-    # ERP 高到底来自「PE 低」还是「利率低」？把利率换成中位数重算一遍就能拆开。
-    # 这一项是下面那张图说明文字的核心——不拆开，就没法说清"便宜"是谁给的。
-    _erp_at_med = float(100 / cur["pe"] - _y10_med)
-    erp_info[key] = {
-        "pe": float(cur["pe"]), "y10": float(cur["y10"]), "erp": float(cur["erp"]),
-        "erp_pct": pct_rank(j["erp"], float(cur["erp"])),
-        "erp_pct_3y": pct_rank(s3, float(cur["erp"])),
-        "pe_pct": pct_rank(j["pe"], float(cur["pe"])),
-        # 近 3 年 ERP 的 40 / 20 分位（bp），给缓冲表当动态阈值用
-        "warn_bp": round(float(s3.quantile(0.40)) * 100, 0),
-        "floor_bp": round(float(s3.quantile(0.20)) * 100, 0),
-        "series": j["erp"], "series_pe": j["pe"], "as_of": j.index[-1].date(),
-        # 利率归中位后的 ERP 及其分位：用来回答"如果利率回到常态，这个估值还便宜吗"
-        "y10_med": _y10_med, "erp_at_med_y10": _erp_at_med,
-        "erp_pct_at_med_y10": pct_rank(j["erp"], _erp_at_med),
-        "pe_med": float(j["pe"].median()),
-        "n": len(j),
-    }
-
-y10_now = float(y10_df["y10"].iloc[-1]) if y10_df is not None and not y10_df.empty else None
-erp_h = erp_info.get("hs300")
-erp_s = erp_info.get("zz1000")
-
-# 展示用的 10Y 必须与 ERP 实际使用的那一天一致。
-# 否则会出现"卡片写 12-07 的利率、ERP 却是拿 12-04 的利率算的"——两个 as-of 混在一行里，
-# 这正是我在美股版里指出过的那个毛病。国债序列通常比指数 PE 早更新一天，很容易踩到。
-if erp_h:
-    y10_shown = float(erp_h["y10"])
-    y10_asof = erp_h["as_of"]
-else:
-    y10_shown = y10_now
-    y10_asof = y10_df["date"].iloc[-1].date() if y10_df is not None and not y10_df.empty else None
-
-erp_gap_bp = (round((erp_h["erp"] * 100) - erp_h["floor_bp"], 0) if erp_h else None)
-
-# --- 5.2 两融 ---
-mg_v = None
-if mg is not None and not mg.empty:
-    mm = mg[mg["date"] >= "2015-01-01"].dropna(subset=["rzyezb"]).copy()
-    if not mm.empty:
-        mm["rz_5d"] = mm["rzjme"].rolling(5).sum() / 1e8
-        cur = mm.iloc[-1]
-        rz5_last = float(mm["rz_5d"].iloc[-1]) if pd.notna(mm["rz_5d"].iloc[-1]) else None
-        mg_v = {
-            "rzyezb": float(cur["rzyezb"]),
-            "rzyezb_pct": pct_rank(mm["rzyezb"], float(cur["rzyezb"])),
-            "rzye_yi": float(cur["rzye"]) / 1e8,
-            "rzjme_yi": float(cur["rzjme"]) / 1e8,
-            "rz_5d": rz5_last,
-            "rz_5d_pct": pct_rank(mm["rz_5d"].dropna(), rz5_last) if rz5_last is not None else None,
-            "series_ratio": mm.set_index("date")["rzyezb"],
-            "as_of": cur["date"].date(),
-            "n": len(mm),
-        }
-
-# --- 5.3 涨跌停 ---
-lim = snap.get("limits") or {}
-zt, dt = lim.get("zt"), lim.get("dt")
-
-# --- 5.4 广度 ---
-br = snap.get("breadth") or {}
-ma20, ma60 = br.get("ma20_pct"), br.get("ma60_pct")
-
-# --- 5.5 大小盘 / 微盘相对强度（20 日）---
-def _rel20(small_key: str):
-    if idx.get("hs300") is None or idx.get(small_key) is None:
-        return None
-    r = pd.concat([idx[small_key].set_index("date")["close"].astype(float).rename("small"),
-                   idx["hs300"].set_index("date")["close"].astype(float).rename("big")],
-                  axis=1, sort=False).dropna()
-    if len(r) <= 25:
-        return None
-    rel = r["small"] / r["big"]
-    ch = ((rel / rel.shift(20) - 1) * 100).dropna()
-    return ch if not ch.empty else None
-
-
-style_series = _rel20("zz1000")
-style20 = float(style_series.iloc[-1]) if style_series is not None else None
-micro_series = _rel20("zz2000")
-micro20 = float(micro_series.iloc[-1]) if micro_series is not None else None
-# 红利相对沪深300：与规模因子正交（实测相关 0.03），用来区分「防御性抱团」与「无差别抛售」
-div_series = _rel20("div")
-div20 = float(div_series.iloc[-1]) if div_series is not None else None
-
 
 def div_state(v) -> str | None:
     """红利相对强度的三分档：|x| < band 只算噪声。
@@ -926,59 +916,237 @@ def div_state(v) -> str | None:
         return "weak"
     return "flat"
 
-# --- 5.6 成交额强度（中证全指 = 全 A 5100+ 只）---
-alla = idx.get("all_a")
-amt_ratio = amt_series = amt_yi = amt_pct = idx20_chg = None
-if alla is not None and not alla.empty and "amount" in alla.columns:
-    a = alla.set_index("date")["amount"].astype(float)
-    a = a[a > 0]
-    if not a.empty:
-        amt_yi = float(a.iloc[-1])
-        ratio = (a / a.rolling(20).mean()).dropna()
-        if not ratio.empty:
-            amt_series = ratio
-            amt_ratio = float(ratio.iloc[-1])
-            amt_pct = pct_rank(ratio, amt_ratio)
-    c = alla.set_index("date")["close"].astype(float)
-    if len(c) > 21:
-        idx20_chg = float((c.iloc[-1] / c.iloc[-21] - 1) * 100)
 
-# --- 5.7 融资买入额 ÷ 全A成交额（流量温度计）---
-rz_buy = rz_buy_pct = rz_buy_asof = None
-if mg is not None and not mg.empty and "rzmre" in mg.columns and amt_yi is not None:
-    jb = pd.concat([mg.set_index("date")["rzmre"].astype(float) / 1e8,
-                    alla.set_index("date")["amount"].astype(float).rename("amt")],
-                   axis=1, sort=False).dropna()
-    jb = jb[(jb["amt"] > 0) & (jb.index >= "2016-01-01")]
-    if not jb.empty:
-        rs = jb["rzmre"] / jb["amt"] * 100
-        rz_buy = float(rs.iloc[-1])
-        rz_buy_asof = rs.index[-1].date()
-        rz_buy_pct = pct_rank(rs, rz_buy)
+def compute_metrics(idx: dict, y10_df, mg, snap: dict) -> dict:
+    """把「指标构建」做成纯函数——**传入的 4 个对象决定 as-of 日期**。
 
-# --- 5.8 汇总成 decide() 的输入 ---
-M = {
-    "rzyezb": mg_v["rzyezb"] if mg_v else None,
-    "rzyezb_pct": mg_v["rzyezb_pct"] if mg_v else None,
-    "rz_5d": mg_v["rz_5d"] if mg_v else None,
-    "rz_buy": rz_buy, "rz_buy_pct": rz_buy_pct,
-    "zt": zt, "dt": dt,
-    "amt_ratio": amt_ratio, "amt_pct": amt_pct,
-    "erp": erp_h["erp"] if erp_h else None,
-    "erp_pct": erp_h["erp_pct"] if erp_h else None,
-    "erp_pct_3y": erp_h["erp_pct_3y"] if erp_h else None,
-    "pe_pct": erp_h["pe_pct"] if erp_h else None,
-    "erp_gap_bp": erp_gap_bp,
-    "y10": y10_shown,
-    "erp_s": erp_s,
-    "ma20": ma20, "ma60": ma60,
-    "style20": style20, "micro20": micro20, "div20": div20,
-    "idx20_chg": idx20_chg,
-}
+    同一段代码既能算"今天"，也能算历史某一天：把 idx/y10/mg 切到那一天、
+    snap 换成当天的快照文件即可。状态跃迁追踪就是靠它重建历史判级的，
+    否则只能从今天开始攒历史，永远没有"上次变化是哪天"。
+    """
+    # --- 5.1 ERP（沪深300 / 中证1000）---
+    erp_info = {}
+    for key in ("hs300", "zz1000"):
+        df = idx.get(key)
+        if df is None or y10_df is None or df.empty or y10_df.empty:
+            erp_info[key] = None
+            continue
+        j = pd.concat([df.set_index("date")[["close", "pe"]].astype(float),
+                       y10_df.set_index("date")[["y10"]].astype(float)],
+                      axis=1, sort=False).dropna(subset=["pe", "y10"])
+        j = j[j["pe"] > 0].sort_index()
+        if j.empty:
+            erp_info[key] = None
+            continue
+        j["erp"] = 100 / j["pe"] - j["y10"]
+        cur = j.iloc[-1]
+        s3 = j["erp"].tail(750)                     # 近 3 年（约 750 个交易日）
+        _y10_med = float(j["y10"].median())
+        # ERP 高到底来自「PE 低」还是「利率低」？把利率换成中位数重算一遍就能拆开。
+        # 这一项是下面那张图说明文字的核心——不拆开，就没法说清"便宜"是谁给的。
+        _erp_at_med = float(100 / cur["pe"] - _y10_med)
+        erp_info[key] = {
+            "pe": float(cur["pe"]), "y10": float(cur["y10"]), "erp": float(cur["erp"]),
+            "erp_pct": pct_rank(j["erp"], float(cur["erp"])),
+            "erp_pct_3y": pct_rank(s3, float(cur["erp"])),
+            "pe_pct": pct_rank(j["pe"], float(cur["pe"])),
+            # 近 3 年 ERP 的 40 / 20 分位（bp），给缓冲表当动态阈值用
+            "warn_bp": round(float(s3.quantile(0.40)) * 100, 0),
+            "floor_bp": round(float(s3.quantile(0.20)) * 100, 0),
+            "series": j["erp"], "series_pe": j["pe"], "as_of": j.index[-1].date(),
+            # 利率归中位后的 ERP 及其分位：用来回答"如果利率回到常态，这个估值还便宜吗"
+            "y10_med": _y10_med, "erp_at_med_y10": _erp_at_med,
+            "erp_pct_at_med_y10": pct_rank(j["erp"], _erp_at_med),
+            "pe_med": float(j["pe"].median()),
+            "n": len(j),
+        }
+
+    y10_now = float(y10_df["y10"].iloc[-1]) if y10_df is not None and not y10_df.empty else None
+    erp_h = erp_info.get("hs300")
+    erp_s = erp_info.get("zz1000")
+
+    # 展示用的 10Y 必须与 ERP 实际使用的那一天一致。
+    # 否则会出现"卡片写 12-07 的利率、ERP 却是拿 12-04 的利率算的"——两个 as-of 混在一行里，
+    # 这正是我在美股版里指出过的那个毛病。国债序列通常比指数 PE 早更新一天，很容易踩到。
+    if erp_h:
+        y10_shown = float(erp_h["y10"])
+        y10_asof = erp_h["as_of"]
+    else:
+        y10_shown = y10_now
+        y10_asof = y10_df["date"].iloc[-1].date() if y10_df is not None and not y10_df.empty else None
+
+    erp_gap_bp = (round((erp_h["erp"] * 100) - erp_h["floor_bp"], 0) if erp_h else None)
+
+    # --- 5.2 两融 ---
+    mg_v = None
+    if mg is not None and not mg.empty:
+        mm = mg[mg["date"] >= "2015-01-01"].dropna(subset=["rzyezb"]).copy()
+        if not mm.empty:
+            mm["rz_5d"] = mm["rzjme"].rolling(5).sum() / 1e8
+            cur = mm.iloc[-1]
+            rz5_last = float(mm["rz_5d"].iloc[-1]) if pd.notna(mm["rz_5d"].iloc[-1]) else None
+            mg_v = {
+                "rzyezb": float(cur["rzyezb"]),
+                "rzyezb_pct": pct_rank(mm["rzyezb"], float(cur["rzyezb"])),
+                "rzye_yi": float(cur["rzye"]) / 1e8,
+                "rzjme_yi": float(cur["rzjme"]) / 1e8,
+                "rz_5d": rz5_last,
+                "rz_5d_pct": pct_rank(mm["rz_5d"].dropna(), rz5_last) if rz5_last is not None else None,
+                "series_ratio": mm.set_index("date")["rzyezb"],
+                "as_of": cur["date"].date(),
+                "n": len(mm),
+            }
+
+    # --- 5.3 涨跌停 ---
+    lim = snap.get("limits") or {}
+    zt, dt = lim.get("zt"), lim.get("dt")
+
+    # --- 5.4 广度 ---
+    br = snap.get("breadth") or {}
+    ma20, ma60 = br.get("ma20_pct"), br.get("ma60_pct")
+
+    # --- 5.5 大小盘 / 微盘相对强度（20 日）---
+    def _rel20(small_key: str):
+        if idx.get("hs300") is None or idx.get(small_key) is None:
+            return None
+        r = pd.concat([idx[small_key].set_index("date")["close"].astype(float).rename("small"),
+                       idx["hs300"].set_index("date")["close"].astype(float).rename("big")],
+                      axis=1, sort=False).dropna()
+        if len(r) <= 25:
+            return None
+        rel = r["small"] / r["big"]
+        ch = ((rel / rel.shift(20) - 1) * 100).dropna()
+        return ch if not ch.empty else None
+
+
+    style_series = _rel20("zz1000")
+    style20 = float(style_series.iloc[-1]) if style_series is not None else None
+    micro_series = _rel20("zz2000")
+    micro20 = float(micro_series.iloc[-1]) if micro_series is not None else None
+    # 红利相对沪深300：与规模因子正交（实测相关 0.03），用来区分「防御性抱团」与「无差别抛售」
+    div_series = _rel20("div")
+    div20 = float(div_series.iloc[-1]) if div_series is not None else None
+
+
+
+    # --- 5.6 成交额强度（中证全指 = 全 A 5100+ 只）---
+    alla = idx.get("all_a")
+    amt_ratio = amt_series = amt_yi = amt_pct = idx20_chg = None
+    if alla is not None and not alla.empty and "amount" in alla.columns:
+        a = alla.set_index("date")["amount"].astype(float)
+        a = a[a > 0]
+        if not a.empty:
+            amt_yi = float(a.iloc[-1])
+            ratio = (a / a.rolling(20).mean()).dropna()
+            if not ratio.empty:
+                amt_series = ratio
+                amt_ratio = float(ratio.iloc[-1])
+                amt_pct = pct_rank(ratio, amt_ratio)
+        c = alla.set_index("date")["close"].astype(float)
+        if len(c) > 21:
+            idx20_chg = float((c.iloc[-1] / c.iloc[-21] - 1) * 100)
+
+    # --- 5.7 融资买入额 ÷ 全A成交额（流量温度计）---
+    rz_buy = rz_buy_pct = rz_buy_asof = None
+    if mg is not None and not mg.empty and "rzmre" in mg.columns and amt_yi is not None:
+        jb = pd.concat([mg.set_index("date")["rzmre"].astype(float) / 1e8,
+                        alla.set_index("date")["amount"].astype(float).rename("amt")],
+                       axis=1, sort=False).dropna()
+        jb = jb[(jb["amt"] > 0) & (jb.index >= "2016-01-01")]
+        if not jb.empty:
+            rs = jb["rzmre"] / jb["amt"] * 100
+            rz_buy = float(rs.iloc[-1])
+            rz_buy_asof = rs.index[-1].date()
+            rz_buy_pct = pct_rank(rs, rz_buy)
+
+    # --- 5.8 汇总成 decide() 的输入 ---
+    M = {
+        "rzyezb": mg_v["rzyezb"] if mg_v else None,
+        "rzyezb_pct": mg_v["rzyezb_pct"] if mg_v else None,
+        "rz_5d": mg_v["rz_5d"] if mg_v else None,
+        "rz_buy": rz_buy, "rz_buy_pct": rz_buy_pct,
+        "zt": zt, "dt": dt,
+        "amt_ratio": amt_ratio, "amt_pct": amt_pct,
+        "erp": erp_h["erp"] if erp_h else None,
+        "erp_pct": erp_h["erp_pct"] if erp_h else None,
+        "erp_pct_3y": erp_h["erp_pct_3y"] if erp_h else None,
+        "pe_pct": erp_h["pe_pct"] if erp_h else None,
+        "erp_gap_bp": erp_gap_bp,
+        "y10": y10_shown,
+        "erp_s": erp_s,
+        "ma20": ma20, "ma60": ma60,
+        "style20": style20, "micro20": micro20, "div20": div20,
+        "idx20_chg": idx20_chg,
+    }
+
+    return {
+        "erp_h": erp_h, "erp_s": erp_s,
+        "y10_shown": y10_shown, "y10_asof": y10_asof, "erp_gap_bp": erp_gap_bp,
+        "mg_v": mg_v, "zt": zt, "dt": dt, "lim": lim, "br": br,
+        "ma20": ma20, "ma60": ma60,
+        "style20": style20, "micro20": micro20, "div20": div20,
+        "amt_ratio": amt_ratio, "amt_series": amt_series, "amt_yi": amt_yi,
+        "amt_pct": amt_pct,
+        "rz_buy": rz_buy, "rz_buy_pct": rz_buy_pct, "rz_buy_asof": rz_buy_asof,
+        "M": M,
+    }
+
+
+_M = compute_metrics(idx, y10_df, mg, snap)
+(erp_h, erp_s, y10_shown, y10_asof, erp_gap_bp,
+ mg_v, zt, dt, lim, br, ma20, ma60, style20, micro20, div20,
+ amt_ratio, amt_series, amt_yi, amt_pct,
+ rz_buy, rz_buy_pct, rz_buy_asof, M) = (
+    _M["erp_h"], _M["erp_s"], _M["y10_shown"], _M["y10_asof"], _M["erp_gap_bp"],
+    _M["mg_v"], _M["zt"], _M["dt"], _M["lim"], _M["br"], _M["ma20"], _M["ma60"],
+    _M["style20"], _M["micro20"], _M["div20"],
+    _M["amt_ratio"], _M["amt_series"], _M["amt_yi"], _M["amt_pct"],
+    _M["rz_buy"], _M["rz_buy_pct"], _M["rz_buy_asof"], _M["M"])
+
 DEC = decide(M)
 layers = {k: {"level": v} for k, v in DEC["level"].items()}
 all_lv = list(DEC["level"].values())
 
+
+# ---- 5.9 状态跃迁追踪：用历史快照重建每一期的判级 ----
+# 关键在于 compute_metrics 是纯函数：把 idx/y10/mg 切到那一天、snap 换成当天快照文件，
+# 就能算出那天的三层与细项等级。所以历史是**回溯重建**的，不用从今天开始攒。
+def _hist_snap_files(limit: int = 60):
+    try:
+        return sorted(D.CACHE.glob("snap_*.json"))[-limit:]
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def build_state_history(sig: str) -> list:
+    out = []
+    for f in _hist_snap_files():
+        d = f.stem.replace("snap_", "")
+        if len(d) != 8 or not d.isdigit():
+            continue
+        ts = pd.Timestamp(f"{d[:4]}-{d[4:6]}-{d[6:8]}")
+        try:
+            obj = json.loads(f.read_text(encoding="utf-8"))
+            mm = compute_metrics(
+                {k: (v[v["date"] <= ts] if v is not None and not v.empty else v)
+                 for k, v in idx.items()},
+                y10_df[y10_df["date"] <= ts] if y10_df is not None else None,
+                mg[mg["date"] <= ts] if mg is not None else None,
+                obj,
+            )
+            dv = decide(mm["M"])
+        except Exception:
+            continue
+        out.append({"date": f"{d[:4]}-{d[4:6]}-{d[6:8]}",
+                    **{k: dv["level"].get(k) for k in ("leverage", "valuation", "trend")},
+                    "items": dv.get("items") or {}})
+    return out
+
+
+_HIST_SIG = "|".join(f"{f.name}:{f.stat().st_mtime_ns}" for f in _hist_snap_files())
+STATE_HIST = build_state_history(_HIST_SIG)
+TRANS = detect_state_transitions(STATE_HIST, datetime.now(CN_TZ).date())
 
 # =========================================================
 # 5b. 实时行情条
@@ -1312,6 +1480,50 @@ st.markdown(
 )
 st.markdown(f'<div class="note" style="margin:-2px 0 10px 4px;">{DEC["detail"]}</div>',
             unsafe_allow_html=True)
+
+# ---- 状态跃迁追踪条：只高亮「发生变化」的信号，解决常亮灯疲劳 ----
+if TRANS["status"] in ("latest", "past"):
+    _ls = TRANS["last"]
+    _tr_dir = _ls["dir"]
+    _tr_col = "#ef4444" if _tr_dir == "worse" else ("#10b981" if _tr_dir == "better" else "#f59e0b")
+    _tag_cls = "hot" if _tr_dir == "worse" else ("good" if _tr_dir == "better" else "warn")
+    _l_txt = " · ".join(c["txt"] for c in _ls["layer_changes"])
+    _i_txt = "、".join(c["txt"] for c in _ls["item_changes"][:4])
+    _body = (_l_txt + (f"（细项：{_i_txt}）" if _i_txt else "")) if _l_txt else f"细项变动：{_i_txt}"
+    _days = (f"{_ls['days_ago']} 天前" if _ls["days_ago"] is not None else _ls["date"])
+    if TRANS["status"] == "latest":
+        st.markdown(
+            f'<div class="trans-bar jump" style="--tr-color:{_tr_col};">'
+            f'<div><span class="trans-tag {_tag_cls}">⚡ 最新一期状态跃迁</span><b>{_body}</b></div>'
+            f'<span class="trans-meta">{_ls["date"]}（{_days}）· 较上期快照 · '
+            f'已归档 {TRANS["history_len"]} 期</span></div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f'<div class="trans-bar" style="--tr-color:#64748b;">'
+            f'<div><span class="trans-tag">状态跃迁追踪</span>上次变化：<b>{_days}</b>'
+            f'（{_ls["date"]} · {_body}）｜ 此后各期三层无新跃迁</div>'
+            f'<span class="trans-meta">已归档 {TRANS["history_len"]} 期</span></div>',
+            unsafe_allow_html=True,
+        )
+elif TRANS["status"] == "stable":
+    _ls = TRANS["last"]
+    st.markdown(
+        f'<div class="trans-bar" style="--tr-color:#3b82f6;">'
+        f'<div><span class="trans-tag">状态跃迁追踪</span>'
+        f'近 {TRANS["history_len"]} 期三层状态保持稳定，无级别跃迁（按既定策略执行）</div>'
+        f'<span class="trans-meta">{_ls["since"]} ~ {_ls["latest"]}</span></div>',
+        unsafe_allow_html=True,
+    )
+else:
+    st.markdown(
+        '<div class="trans-bar" style="--tr-color:#475569;">'
+        '<div><span class="trans-tag">状态跃迁追踪</span>'
+        '已启用 · 至少需要两期快照才能比对，等下一个交易日 Actions 写入后开始追踪</div>'
+        '<span class="trans-meta">0 期归档</span></div>',
+        unsafe_allow_html=True,
+    )
 
 
 # =========================================================

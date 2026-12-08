@@ -26,9 +26,11 @@ SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
               "parse_tencent_quote", "in_session", "rt_bar_html", "rt_state",
+              "diff_snapshots", "detect_state_transitions",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
-WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
+WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
+               "G_KEYS", "LEVEL_CN", "ITEM_CN"}
 
 tree = ast.parse(io.open(SRC, encoding="utf-8").read())
 
@@ -492,6 +494,49 @@ for hh, mm, want in ((9, 29, False), (9, 30, True), (11, 30, True), (11, 31, Fal
     check(f"{hh:02d}:{mm:02d} 是否交易时段", IS(datetime(2026, 12, 8, hh, mm)), want)
 check("周六不算交易时段", IS(datetime(2026, 12, 5, 10, 0)), False)
 check("周日不算交易时段", IS(datetime(2026, 12, 6, 10, 0)), False)
+
+print()
+print("=" * 64)
+print("[16e] 状态跃迁：逐项映射与跨期比对")
+print("=" * 64)
+r = decide(mk())
+check("items 项数与 n_items 必须一致（G_KEYS 与 G 对不上会静默截断）",
+      len(r["items"]), r["n_items"])
+check("11 个判定项", len(r["items"]), 11)
+check("leverage 5 项 / valuation 3 项 / trend 3 项",
+      [len(ns["G_KEYS"][k]) for k in ("leverage", "valuation", "trend")], [5, 3, 3])
+
+ds = ns["diff_snapshots"]
+_a = {"leverage": "yellow", "valuation": "green", "trend": "green",
+      "items": {"dt": "yellow", "pe": "green"}}
+_b = {"leverage": "green", "valuation": "green", "trend": "green",
+      "items": {"dt": "green", "pe": "green"}}
+d = ds(_a, _b)
+check("识别出 1 处层跃迁", len(d["layer_changes"]), 1)
+check("方向判为 better", d["dir"], "better")
+check("识别出 1 处细项跃迁", len(d["item_changes"]), 1)
+check_true("文案带箭头", "→" in d["layer_changes"][0]["txt"])
+check("完全相同 -> 无变化", ds(_b, _b)["has_change"], False)
+check("unknown 不参与比对（不把看不见当变化）",
+      ds({"leverage": "unknown"}, {"leverage": "red"})["has_change"], False)
+check("更差的方向优先", ds({"leverage": "green", "trend": "red"},
+                           {"leverage": "yellow", "trend": "green"})["dir"], "worse")
+
+dtr = ns["detect_state_transitions"]
+check("空历史 -> empty", dtr([], date(2026, 12, 8))["status"], "empty")
+_h = [{"date": "2026-12-01", "leverage": "green"},
+      {"date": "2026-12-02", "leverage": "green"}]
+check("全期不变 -> stable", dtr(_h, date(2026, 12, 8))["status"], "stable")
+_r = dtr(_h + [{"date": "2026-12-08", "leverage": "red"}], date(2026, 12, 8))
+check("末期变化 -> latest", _r["status"], "latest")
+check("latest 的 days_ago", _r["last"]["days_ago"], 0)
+_r = dtr(_h + [{"date": "2026-12-03", "leverage": "red"},
+               {"date": "2026-12-08", "leverage": "red"}], date(2026, 12, 8))
+check("变化在中间 -> past", _r["status"], "past")
+check("past 的 days_ago", _r["last"]["days_ago"], 5)
+_r = dtr([{"date": "2026-12-08", "leverage": "red"},
+          {"date": "2026-12-01", "leverage": "green"}], date(2026, 12, 8))
+check("乱序输入也能正确排序", _r["status"], "latest")
 
 print()
 print("=" * 64)
