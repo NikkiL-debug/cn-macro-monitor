@@ -25,7 +25,7 @@ SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
-              "parse_tencent_quote", "in_session",
+              "parse_tencent_quote", "in_session", "rt_bar_html",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
@@ -428,6 +428,26 @@ check("中证1000 成交额量级正确", round(_q["s_sh000852"]["amount_yi"]), 
 check("空字符串不产生条目", "s_sh000922" in _q, False)
 check("脏输入不抛异常", pq("garbage;;v_x=;"), {})
 check("缺字段不抛异常", pq('v_s_a="1~A~000000"'), {})
+
+RT_CODES = {"hs300": "s_sh000300", "zz500": "s_sh000905", "zz1000": "s_sh000852",
+            "all_a": "s_sh000985", "div": "s_sh000922"}
+RT_NAMES = {"hs300": "沪深300", "zz500": "中证500", "zz1000": "中证1000",
+            "all_a": "中证全指", "div": "中证红利"}
+ns.update({"RT_CODES": RT_CODES, "RT_NAMES": RT_NAMES})
+rb = ns["rt_bar_html"]
+_q2 = {"s_sh000300": {"name": "沪深300", "last": 4013.84, "chg": 19.73, "pct": 0.49, "amount_yi": 3973.5},
+       "s_sh000985": {"name": "中证全指", "last": 4995.25, "chg": 92.10, "pct": 1.88, "amount_yi": 14889.3}}
+_h_live = rb(_q2, "live", {"zt": 108, "dt": 4}, "10:30:00")
+_h_close = rb(_q2, "close", {"zt": 108, "dt": 4}, "15:36")
+check_true("盘中标签是「实时」", ">实时<" in _h_live)
+check("盘中不提「今日收盘」", "今日收盘" in _h_live, False)
+check_true("收盘后标签是「今日收盘」", ">今日收盘<" in _h_close)
+check_true("收盘后带 close 样式", 'rt-bar close' in _h_close)
+check("收盘后不叫「实时」", ">实时<" in _h_close, False)
+check_true("涨用 up 类（红涨）", 'class="up"' in _h_close)
+check_true("成交额已换算成亿元", "14,889 亿" in _h_close)
+check_true("涨停家数带进条里", "涨停 <b>108</b>" in _h_close)
+check("空报价不崩", rb({}, "close", None, "15:36") != "", True)
 
 IS = ns["in_session"]
 for hh, mm, want in ((9, 29, False), (9, 30, True), (11, 30, True), (11, 31, False),

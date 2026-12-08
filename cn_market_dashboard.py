@@ -300,6 +300,9 @@ details.more > summary::-webkit-details-marker { display:none; }
 .rt-item span { font-family:ui-monospace,Consolas,monospace; font-size:.72rem; }
 .rt-meta { margin-left:auto; font-size:.68rem; color:#94a3b8; white-space:nowrap; }
 .rt-meta b { color:#cbd5e1; font-family:ui-monospace,Consolas,monospace; }
+.rt-bar.close { background:rgba(59,130,246,.06); border-color:rgba(59,130,246,.30);
+    border-left-color:#3b82f6; }
+.rt-bar.close .rt-tag { background:rgba(59,130,246,.22); color:#93c5fd; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -1046,21 +1049,11 @@ def in_session(now: datetime) -> bool:
     return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
 
 
-@st.fragment(run_every=60)
-def render_realtime() -> None:
-    """每 60s 只重跑这一小块，不动整页。非交易时段直接不渲染。"""
-    now = datetime.now(CN_TZ)
-    if not in_session(now):
-        return
-    q = fetch_rt_quotes()
-    if not q:
-        return
-    # 数据驱动地确认「今天真的是交易日」：涨停池给的日期不是今天，就说明休市。
-    # 只靠 weekday 判断会在法定节假日误报（那天腾讯返回的是上一交易日的收盘）。
-    lp = fetch_rt_limits()
-    if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
-        return
+def rt_bar_html(q: dict, mode: str, lp: dict | None, ts: str) -> str:
+    """行情条的 HTML。mode = "live"（盘中）或 "close"（当日已收盘）。
 
+    收盘后不再叫「实时」——那时拿到的就是官方收盘价，叫实时反而让人以为还会变。
+    """
     items = ""
     for k in ("hs300", "zz500", "zz1000", "all_a", "div"):
         v = q.get(RT_CODES[k])
@@ -1070,19 +1063,53 @@ def render_realtime() -> None:
         items += (f'<span class="rt-item">{RT_NAMES[k]}'
                   f'<b>{v["last"]:,.2f}</b>'
                   f'<span class="{cls}">{v["pct"]:+.2f}%</span></span>')
-
     meta = []
     if q.get(RT_CODES["all_a"]):
         meta.append(f'全A成交额 <b>{q[RT_CODES["all_a"]]["amount_yi"]:,.0f} 亿</b>')
     if lp and lp.get("zt") is not None:
         meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>')
-    meta.append(now.strftime("%H:%M:%S"))
+    meta.append(ts)
+    tag = "实时" if mode == "live" else "今日收盘"
+    tail = "仅展示，判级仍用收盘口径" if mode == "live" else "已收盘，判级仍用快照口径"
+    return (f'<div class="rt-bar {mode}"><span class="rt-tag">{tag}</span>{items}'
+            f'<span class="rt-meta">{" · ".join(meta)} ｜ {tail}</span></div>')
 
-    st.markdown(
-        f'<div class="rt-bar"><span class="rt-tag">实时</span>{items}'
-        f'<span class="rt-meta">{" · ".join(meta)} ｜ 仅展示，判级仍用收盘口径</span></div>',
-        unsafe_allow_html=True,
-    )
+
+# 模块级判断：现在是「盘中」「今日已收盘」还是「都不是」。
+# 只有前两种才去拉实时源，其余情况连请求都不发。
+_now_rt = datetime.now(CN_TZ)
+_rt_mode: str | None = None
+_rt_q: dict = {}
+_rt_lp: dict | None = None
+if _now_rt.weekday() < 5:
+    _hm = _now_rt.hour * 100 + _now_rt.minute
+    if in_session(_now_rt):
+        _rt_q = fetch_rt_quotes()
+        if _rt_q:
+            _rt_mode = "live"
+    elif _hm >= 1505:
+        # 15:05 之后当日收盘价已定（15:00 收盘集合竞价结束）。
+        # 用涨停池的日期确认今天真的是交易日——法定节假日那天腾讯返回的是
+        # 上一交易日的收盘，直接拿来当「今日收盘」就是假的。
+        _q = fetch_rt_quotes()
+        _lp = fetch_rt_limits()
+        if _q and _lp and _lp.get("date") == _now_rt.strftime("%Y%m%d"):
+            _rt_q, _rt_lp, _rt_mode = _q, _lp, "close"
+
+
+@st.fragment(run_every=60)
+def render_realtime_live() -> None:
+    """盘中每 60s 只重跑这一小块，不动整页。"""
+    now = datetime.now(CN_TZ)
+    if not in_session(now):
+        return
+    q = fetch_rt_quotes()
+    if not q:
+        return
+    lp = fetch_rt_limits()
+    if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
+        return
+    st.markdown(rt_bar_html(q, "live", lp, now.strftime("%H:%M:%S")), unsafe_allow_html=True)
 
 
 # =========================================================
@@ -1203,7 +1230,10 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-render_realtime()
+render_realtime_live()
+if _rt_mode == "close":
+    st.markdown(rt_bar_html(_rt_q, "close", _rt_lp, _now_rt.strftime("%H:%M")),
+                unsafe_allow_html=True)
 
 # --- 数据新鲜度：按「应到快照的工作日」判断，不再用固定的 30 小时 ---
 if _stale:
@@ -1222,7 +1252,15 @@ elif _lag_soft:
         unsafe_allow_html=True,
     )
 
-if _asof_gap:
+if _rt_mode == "close":
+    # 当日收盘价已经有了，就别说「口径不一致」这种吓人的话，直接讲清楚哪块更新了。
+    st.markdown(
+        f'<div class="lag-note">行情与涨跌停已更新至 <b>{_now_rt.strftime("%m-%d")} 收盘</b>；'
+        f'三层判级仍用 <b>{_idx_asof}</b> 收盘口径 —— 中证滚动 PE（ERP）与两融要等 18:00 后，'
+        f'广度要等个股日线落盘，齐了由 19:20 的 Actions 统一进快照</div>',
+        unsafe_allow_html=True,
+    )
+elif _asof_gap:
     _extra = (f"（抓取时刻 <b>{_snap_dt.strftime('%H:%M')}</b> 在盘中，涨停家数还会变）"
               if _intraday else "")
     st.markdown(
@@ -1448,9 +1486,26 @@ def idx_last(key: str):
 
 hs_c, hs_chg, hs_d = idx_last("hs300")
 zz_c, zz_chg, zz_d = idx_last("zz1000")
+
+# 当日已收盘时，指数点位与涨跌幅用**当日收盘**覆盖快照里的上一交易日收盘。
+# 只覆盖这两个纯展示项，不碰成交额/广度/PE：
+#   成交额牵动 decide() 判级、卡片数值与缓冲表三处，单独改一处会立刻口径打架；
+#   而指数点位只出现在 KPI 一格，改了零副作用，且它是用户一眼就觉得「滞后」的那格。
+_hs_sub = f"as-of {hs_d}" if hs_d else ""
+_zz_sub = "小盘代表"
+if _rt_mode == "close":
+    _q_hs = _rt_q.get(RT_CODES["hs300"])
+    _q_zz = _rt_q.get(RT_CODES["zz1000"])
+    if _q_hs:
+        hs_c, hs_chg = _q_hs["last"], _q_hs["pct"]
+        _hs_sub = f"as-of {_now_rt.strftime('%m-%d')} 收盘"
+    if _q_zz:
+        zz_c, zz_chg = _q_zz["last"], _q_zz["pct"]
+        _zz_sub = f"小盘代表 · as-of {_now_rt.strftime('%m-%d')} 收盘"
+
 kpi = []
-kpi.append(("沪深300", f"{hs_c:,.0f}" if hs_c else "—", hs_chg, f"as-of {hs_d}" if hs_d else ""))
-kpi.append(("中证1000", f"{zz_c:,.0f}" if zz_c else "—", zz_chg, "小盘代表"))
+kpi.append(("沪深300", f"{hs_c:,.0f}" if hs_c else "—", hs_chg, _hs_sub))
+kpi.append(("中证1000", f"{zz_c:,.0f}" if zz_c else "—", zz_chg, _zz_sub))
 kpi.append(("10Y 国债", f"{y10_shown:.2f}%" if y10_shown is not None else "—", None,
             (f"as-of {y10_asof}" if y10_asof else "")
             + (" · 历史极低区" if y10_shown is not None and y10_shown < 2.0 else "")))
@@ -1464,6 +1519,8 @@ _lim_sub = (f"as-of {_lim_date[4:6]}-{_lim_date[6:8]}" if len(_lim_date) == 8 el
 kpi.append(("涨停 / 跌停", f"{zt}/{dt}" if zt is not None else "—", None, _lim_sub))
 kpi.append(("全A成交额", f"{amt_yi:,.0f} 亿" if amt_yi is not None else "—", None,
             (f"{fmt(amt_ratio, 'x')} 20日均值 · {_pct_s(amt_pct)}"
+             # 收盘后指数已换成当日、成交额仍是快照，两者并排会被看成矛盾，所以标 as-of
+             + (f" · as-of {_idx_asof}" if _rt_mode == "close" else "")
              if amt_ratio is not None else "数据缺失")))
 kpi.append(("沪深300 ERP", fmt(erp_h["erp"], "%", 2, True) if erp_h else "—", None,
             f"{_pct_s(erp_h['erp_pct'])} · PE {_pct_s(erp_h['pe_pct'])}" if erp_h else ""))
