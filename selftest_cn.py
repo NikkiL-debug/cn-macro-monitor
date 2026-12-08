@@ -27,6 +27,7 @@ WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "wo
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
               "parse_tencent_quote", "in_session", "rt_bar_html", "rt_state",
               "diff_snapshots", "detect_state_transitions",
+              "fmt_dir", "join_deltas", "delta_n", "pct_rank_series", "_hist_val_delta",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
@@ -537,6 +538,54 @@ check("past 的 days_ago", _r["last"]["days_ago"], 5)
 _r = dtr([{"date": "2026-12-08", "leverage": "red"},
           {"date": "2026-12-01", "leverage": "green"}], date(2026, 12, 8))
 check("乱序输入也能正确排序", _r["status"], "latest")
+
+print()
+print("=" * 64)
+print("[16f] 5 日 / 20 日变化：方向语义与边界")
+print("=" * 64)
+fd = ns["fmt_dir"]
+check("越高越差 + 上升 -> d-bad", 'class="d-bad"' in fd(0.09, "pp", 2, True), True)
+check("越高越差 + 下降 -> d-good", 'class="d-good"' in fd(-0.09, "pp", 2, True), True)
+check("越高越好 + 上升 -> d-good", 'class="d-good"' in fd(18, "bp", 0, False), True)
+check("越高越好 + 下降 -> d-bad", 'class="d-bad"' in fd(-18, "bp", 0, False), True)
+check("中性模式一律 d-flat（双向指标不许判好坏）",
+      'class="d-flat"' in fd(-0.45, "x", 2, True, neutral=True), True)
+check("走平 -> 箭头为 →0", fd(0.0, "pp", 2), '<span class="d-flat">→0pp</span>')
+check("NaN 与 None 都返回空串", (fd(None), fd(float("nan"))), ("", ""))
+check("符号与单位", fd(1.234, "%", 2, False), '<span class="d-good">↑+1.23%</span>')
+
+jd = ns["join_deltas"]
+check("两段都空 -> 空串", jd("", ""), "")
+check("只有 d5 -> 不带分隔符", "｜" in jd('<span>a</span>', ""), False)
+check_true("两段都有 -> 带分隔符", "｜" in jd('<span>a</span>', '<span>b</span>'))
+check_true("标签可换（两融净买入用「较前 5 日」）", "较前 5 日" in jd("<b>1</b>", "", "较前 5 日", "较 20 日前"))
+
+dn = ns["delta_n"]
+check("历史不足 n+1 个 -> None", dn(pd.Series([1.0, 2.0, 3.0]), 5), None)
+check("正常差分", dn(pd.Series([1.0, 2.0, 4.0]), 1), 2.0)
+check("空序列 -> None", dn(pd.Series([], dtype=float), 1), None)
+check("None 输入 -> None", dn(None, 1), None)
+check("含 NaN 的最新值 -> None（不能拿 NaN 当变化量）",
+      dn(pd.Series([1.0, 2.0, float("nan")]), 1), None)
+
+ps = ns["pct_rank_series"]
+_r = ps(pd.Series([1.0, 2.0, 3.0, 4.0]))
+check("分位序列末值 = 100（最大值）", round(float(_r.iloc[-1]), 1), 100.0)
+check("分位序列首值 = 25（四等分）", round(float(_r.iloc[0]), 1), 25.0)
+check("全空 -> None", ps(pd.Series([], dtype=float)), None)
+
+hv = ns["_hist_val_delta"]
+_h2 = [{"date": "2026-12-01", "vals": {"dt": 10}},
+       {"date": "2026-12-02", "vals": {"dt": 40}}]
+check("归档不足 -> None", hv(_h2, "dt", 5), None)
+check("刚好够 -> 差值", hv(_h2, "dt", 1), 30)
+_h6 = [{"date": f"2026-12-0{i}", "vals": {"dt": i * 10}} for i in range(1, 7)]
+check("6 期 -> Δ5d 正确", hv(_h6, "dt", 5), 50)
+check("乱序归档也能算对",
+      hv([_h6[3], _h6[0], _h6[5], _h6[1], _h6[4], _h6[2]], "dt", 5), 50)
+check("字段缺失的期被跳过（不参与对齐）",
+      hv(_h6[:5] + [{"date": "2026-12-06", "vals": {}}], "dt", 5), None)
+check("vals 整个缺失也不崩", hv([{"date": "2026-12-01"}], "dt", 1), None)
 
 print()
 print("=" * 64)

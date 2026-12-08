@@ -219,6 +219,12 @@ st.markdown("""
 .li-name { display:flex; align-items:center; gap:6px; white-space:nowrap; font-weight:600; }
 .li-val { font-family:ui-monospace,Consolas,monospace; font-weight:700; color:#f8fafc; white-space:nowrap; }
 .li-note { color:#94a3b8; font-size:.69rem; padding-left:14px; line-height:1.35; }
+/* 5 日 / 20 日变化：语义色（变好=绿、变差=红、走平=灰），与红涨绿跌的行情色无关 */
+.li-delta { font-size:.67rem; color:#7d8da5; padding-left:14px; line-height:1.3; margin-top:1px; }
+.li-delta .lb { color:#64748b; }
+.d-good { color:#10b981; font-weight:600; }
+.d-bad  { color:#ef4444; font-weight:600; }
+.d-flat { color:#94a3b8; font-weight:600; }
 .led { width:8px; height:8px; border-radius:50%; flex-shrink:0; }
 .led-green { background:#10b981; box-shadow:0 0 6px rgba(16,185,129,.6); }
 .led-yellow { background:#f59e0b; box-shadow:0 0 6px rgba(245,158,11,.6); }
@@ -489,6 +495,155 @@ ITEM_CN = {
     "erp": "沪深300 ERP", "pe": "PE 分位", "erp_s": "中证1000 ERP",
     "ma20_60": "均线广度", "style20": "大小盘相对", "micro20": "微盘相对",
 }
+
+
+def fmt_dir(val, unit: str = "", digits: int = 0, high_is_bad: bool = False,
+            flat_eps: float = 1e-9, neutral: bool = False) -> str:
+    """把变化量格式化成带箭头与语义色的小字：变好=绿、变差=红、走平=灰。
+
+    注意这是**语义色**，不是行情色：两融占比上升是「变差」（杠杆变热）→ 标红，
+    与 A 股「红涨绿跌」的方向无关。
+
+    neutral=True 用于**双向指标**（微盘相对、成交额强度）：涨跌本身没有好坏，
+    只在极端时才由 band 判级。这类指标一旦套用单向语义色，会出现
+    「成交额从 0.9x 掉到 0.45x（地量恶化）却标绿」的荒谬读法。
+    """
+    if val is None or val != val:          # None 或 NaN
+        return ""
+    if abs(val) <= flat_eps:
+        return f'<span class="d-flat">→0{unit}</span>'
+    is_up = val > 0
+    arrow = "↑" if is_up else "↓"
+    if neutral:
+        cls = "d-flat"
+    else:
+        cls = ("d-bad" if is_up else "d-good") if high_is_bad else ("d-good" if is_up else "d-bad")
+    return f'<span class="{cls}">{arrow}{val:+.{digits}f}{unit}</span>'
+
+
+def join_deltas(d5: str, d20: str, lbl5: str = "Δ5d", lbl20: str = "Δ20d") -> str:
+    parts = []
+    if d5:
+        parts.append(f'<span class="lb">{lbl5}</span> {d5}')
+    if d20:
+        parts.append(f'<span class="lb">{lbl20}</span> {d20}')
+    return " ｜ ".join(parts)
+
+
+def delta_n(series, n: int):
+    """序列第 n 个观测之前到最新的绝对变化量。历史不足返回 None。"""
+    try:
+        if series is None or len(series) <= n:
+            return None
+        v = float(series.iloc[-1]) - float(series.iloc[-(n + 1)])
+        return v if v == v else None          # 过滤 NaN
+    except Exception:
+        return None
+
+
+def pct_rank_series(series):
+    """全样本分位序列（0-100）。用它才能算「分位本身的变化」。
+
+    直接对每个时点算「当时的分位」是 O(n²)；这里用全样本排名近似，
+    含义是「该时点的值在全样本里排第几」——这正是卡片上那个分位的定义。
+    """
+    try:
+        s = series.dropna()
+        if s.empty:
+            return None
+        return s.rank(pct=True) * 100.0
+    except Exception:
+        return None
+
+
+def build_deltas(idx: dict, mg, M: dict) -> dict:
+    """每个判定项的 5 日 / 20 日变化（一律收盘口径，不吃实时价）。
+
+    返回 {key: {"d5": str, "d20": str}}，值已是 HTML 片段；算不出来的项整段为空。
+    key 与 G_KEYS 一一对应，render_layer 按名字取。
+    """
+    out: dict = {}
+
+    def _put(key, d5, d20, unit="", digits=0, high_is_bad=False, eps=None, neutral=False):
+        e = (10 ** -digits / 2) if eps is None else eps
+        out[key] = {"d5": fmt_dir(d5, unit, digits, high_is_bad, e, neutral),
+                    "d20": fmt_dir(d20, unit, digits, high_is_bad, e, neutral)}
+
+    # --- 杠杆层 ---
+    if mg is not None and not mg.empty and "rzyezb" in mg:
+        s = pd.to_numeric(mg["rzyezb"], errors="coerce").dropna()
+        _put("rzyezb", delta_n(s, 5), delta_n(s, 20), "pp", 2, high_is_bad=True)
+    # 两融净买入本身就是 5 日累计，再取「5 日累计的 5 日变化」= 最近 5 日 vs 前 5 日
+    if mg is not None and not mg.empty and "rzjme" in mg:
+        s5 = (pd.to_numeric(mg["rzjme"], errors="coerce") / 1e8).rolling(5).sum().dropna()
+        _put("rz5d", delta_n(s5, 5), delta_n(s5, 20), " 亿", 0, high_is_bad=True, eps=0.5)
+    if (mg is not None and not mg.empty and "rzmre" in mg
+            and idx.get("all_a") is not None and not idx["all_a"].empty):
+        _amt = idx["all_a"].set_index("date")["amount"].astype(float)
+        _amt = _amt[_amt > 0]
+        _j = pd.concat([pd.to_numeric(mg.set_index("date")["rzmre"], errors="coerce") / 1e8,
+                        _amt.rename("amt")], axis=1, sort=True).dropna()
+        _j = _j[_j.index >= "2016-01-01"]
+        if len(_j) > 21:
+            _r = (_j["rzmre"] / _j["amt"] * 100).dropna()
+            _put("rz_buy", delta_n(_r, 5), delta_n(_r, 20), "pp", 2, high_is_bad=True)
+    _as = M.get("amt_series")
+    if _as is not None and len(_as) > 21:
+        # 成交额是双向指标：过热才判级，但「掉到地量」同样糟糕，套单向色会标绿
+        _put("amt_ratio", delta_n(_as, 5), delta_n(_as, 20), "x", 2, high_is_bad=True, neutral=True)
+    # 跌停家数没有免费历史序列（东财涨停池只给当日），只能靠快照归档积累 —— 见 _hist_val_delta
+
+    # --- 估值层 ---
+    _h = M.get("erp_h") or {}
+    if _h.get("series") is not None and len(_h["series"]) > 21:
+        _put("erp", (lambda v: v * 100 if v is not None else None)(delta_n(_h["series"], 5)),
+             (lambda v: v * 100 if v is not None else None)(delta_n(_h["series"], 20)),
+             "bp", 0, high_is_bad=False, eps=0.5)
+    if _h.get("series_pe") is not None and len(_h["series_pe"]) > 21:
+        _pp = pct_rank_series(_h["series_pe"])
+        _put("pe", delta_n(_pp, 5), delta_n(_pp, 20), "pp", 1, high_is_bad=True, eps=0.05)
+    _s = M.get("erp_s") or {}
+    if _s.get("series") is not None and len(_s["series"]) > 21:
+        _put("erp_s", (lambda v: v * 100 if v is not None else None)(delta_n(_s["series"], 5)),
+             (lambda v: v * 100 if v is not None else None)(delta_n(_s["series"], 20)),
+             "bp", 0, high_is_bad=False, eps=0.5)
+
+    # --- 趋势层 ---
+    # 均线广度同样没有历史序列（要靠快照归档）
+    for key, big in (("style20", "zz1000"), ("micro20", "zz2000")):
+        try:
+            if idx.get(big) is None or idx.get("hs300") is None:
+                continue
+            _c = pd.concat([idx[big].set_index("date")["close"].astype(float).rename("a"),
+                            idx["hs300"].set_index("date")["close"].astype(float).rename("b")],
+                           axis=1, sort=True).dropna()
+            if len(_c) < 45:
+                continue
+            _rel = _c["a"] / _c["b"]
+            _ch = ((_rel / _rel.shift(20) - 1) * 100).dropna()
+            # 微盘用 band 判级（暴跌=踩踏、暴涨=拥挤），两头都坏 → 变化量取中性色
+            _put(key, delta_n(_ch, 5), delta_n(_ch, 20), "pp", 2,
+                 high_is_bad=False, neutral=(key == "micro20"))
+        except Exception:
+            continue
+    return out
+
+
+def _hist_val_delta(hist: list, field: str, n: int):
+    """从快照归档里取某字段 n 期前的变化量。归档不足 n+1 期时返回 None。
+
+    跌停家数、均线广度这类「只有当日快照、没有免费历史序列」的指标只能走这条路：
+    每多跑一天 Actions 就多一期，历史自然长出来，不需要额外维护。
+    """
+    vals = []
+    for h in sorted([x for x in hist if isinstance(x, dict) and x.get("date")],
+                    key=lambda x: str(x["date"])):
+        v = (h.get("vals") or {}).get(field)
+        if v is not None:
+            vals.append(v)
+    if len(vals) <= n:
+        return None
+    return vals[-1] - vals[-(n + 1)]
 
 
 def diff_snapshots(prev: dict, cur: dict) -> dict:
@@ -1140,13 +1295,32 @@ def build_state_history(sig: str) -> list:
             continue
         out.append({"date": f"{d[:4]}-{d[4:6]}-{d[6:8]}",
                     **{k: dv["level"].get(k) for k in ("leverage", "valuation", "trend")},
-                    "items": dv.get("items") or {}})
+                    "items": dv.get("items") or {},
+                    # 存原始数值：跌停家数 / 均线广度 没有免费历史序列，只能靠这份归档
+                    # 一期一期长出来，才能算出它们的 5 日 / 20 日变化。
+                    "vals": {"dt": mm.get("dt"), "ma20": mm.get("ma20"),
+                             "ma60": mm.get("ma60"), "zt": mm.get("zt")}})
     return out
 
 
-_HIST_SIG = "|".join(f"{f.name}:{f.stat().st_mtime_ns}" for f in _hist_snap_files())
+# sig 里带版本号：函数体改了但文件 mtime 不变时，旧缓存会一直返回，
+# 新增的 vals 字段就永远出不来（踩过）。
+_HIST_SIG = "v2|" + "|".join(f"{f.name}:{f.stat().st_mtime_ns}" for f in _hist_snap_files())
 STATE_HIST = build_state_history(_HIST_SIG)
 TRANS = detect_state_transitions(STATE_HIST, datetime.now(CN_TZ).date())
+
+# ---- 5.95 每个判定项的 5 日 / 20 日变化 ----
+# 有免费历史序列的（两融/ERP/成交额/风格）直接从序列算；
+# 跌停家数与均线广度只有当日快照，靠 STATE_HIST 归档一期期长出来，不足时不显示。
+DELTAS = build_deltas(idx, mg, _M)
+for _fld, _key, _unit, _dig, _hib in (("dt", "dt", " 家", 0, True),
+                                      ("ma60", "ma20_60", "pp", 1, False)):
+    _v5 = _hist_val_delta(STATE_HIST, _fld, 5)
+    _v20 = _hist_val_delta(STATE_HIST, _fld, 20)
+    if _v5 is not None or _v20 is not None:
+        _e = 10 ** -_dig / 2
+        DELTAS[_key] = {"d5": fmt_dir(_v5, _unit, _dig, _hib, _e),
+                        "d20": fmt_dir(_v20, _unit, _dig, _hib, _e)}
 
 # =========================================================
 # 5b. 实时行情条
@@ -1536,76 +1710,93 @@ def render_layer(key: str) -> str:
 
     if key == "leverage":
         if mg_v:
-            items.append(("两融余额占比", fmt(mg_v["rzyezb"], "%"),
+            items.append(("rzyezb", "两融余额占比", fmt(mg_v["rzyezb"], "%"),
                           f"{fmt(mg_v['rzye_yi'], ' 亿', 0)} · {_pct_s(mg_v['rzyezb_pct'])}（2015 起）"
                           f" · as-of {str(mg_v['as_of'])[5:]}",
                           grade_high_bad(mg_v["rzyezb"], "rzyezb")))
             _d = "加杠杆追高" if (mg_v["rz_5d"] or 0) >= 0 else "去杠杆 / 强平"
-            items.append(("两融净买入",
+            items.append(("rz5d", "两融净买入",
                           fmt(mg_v["rz_5d"], " 亿", 0, True),
                           f"5 日累计 · {_d} · 当日 {fmt(mg_v['rzjme_yi'], ' 亿', 0, True)}",
                           grade_rz5d(mg_v["rz_5d"])))
         else:
-            items.append(("两融余额占比", "—", "数据缺失", "unknown"))
-            items.append(("两融净买入", "—", "数据缺失", "unknown"))
-        items.append(("融资买入占比", fmt(rz_buy, "%"),
+            items.append(("rzyezb", "两融余额占比", "—", "数据缺失", "unknown"))
+            items.append(("rz5d", "两融净买入", "—", "数据缺失", "unknown"))
+        items.append(("rz_buy", "融资买入占比", fmt(rz_buy, "%"),
                       (f"融资买入额 ÷ 全A成交额 · {_pct_s(rz_buy_pct)}"
                        + (f" · as-of {str(rz_buy_asof)[5:]}" if rz_buy_asof else "")),
                       grade_high_bad(rz_buy, "rz_buy")))
         _amt_state = ("过热" if (amt_ratio is not None and amt_ratio >= TH["amt_ratio"]["warn"])
                       else ("地量" if (amt_ratio is not None and amt_ratio <= TH["amt_dry"]["warn"])
                             else "正常"))
-        items.append(("成交额强度", fmt(amt_ratio, "x"),
+        items.append(("amt_ratio", "成交额强度", fmt(amt_ratio, "x"),
                       f"全A成交额 {fmt(amt_yi, ' 亿', 0)} · {_pct_s(amt_pct)} · {_amt_state}"
                       "（地量只提示、不判级）",
                       grade_high_bad(amt_ratio, "amt_ratio")))
-        items.append(("涨停 / 跌停", f"{zt if zt is not None else '—'} / {dt if dt is not None else '—'}",
+        items.append(("dt", "涨停 / 跌停", f"{zt if zt is not None else '—'} / {dt if dt is not None else '—'}",
                       f"涨停≥{TH['zt']['hot']} 亢奋 · 跌停≥{TH['dt']['crit']} 恐慌",
                       grade_high_bad(dt, "dt")))
     elif key == "valuation":
         if erp_h:
-            items.append(("沪深300 ERP", fmt(erp_h["erp"], "%", 2, True),
+            items.append(("erp", "沪深300 ERP", fmt(erp_h["erp"], "%", 2, True),
                           f"PE {fmt(erp_h['pe'])} · 10Y {fmt(erp_h['y10'], '%')} · "
                           f"ERP {_pct_s(erp_h['erp_pct'])}（3年 {_pct_s(erp_h['erp_pct_3y'])}）",
                           worst_of(grade_low_bad(erp_h["erp_pct"], "erp_pct"),
                                    grade_low_bad(erp_h["erp_pct_3y"], "erp_pct_3y"))))
-            items.append(("沪深300 PE 分位", _pct_s(erp_h["pe_pct"]),
+            items.append(("pe", "沪深300 PE 分位", _pct_s(erp_h["pe_pct"]),
                           f"PE {fmt(erp_h['pe'])} · 与 ERP 分位背离 "
                           f"{fmt((erp_h['erp_pct'] or 0) - (erp_h['pe_pct'] or 0), '', 0, True)} 个分位",
                           grade_high_bad(erp_h["pe_pct"], "pe_pct")))
         else:
-            items.append(("沪深300 ERP", "—", "数据缺失", "unknown"))
-            items.append(("沪深300 PE 分位", "—", "数据缺失", "unknown"))
+            items.append(("erp", "沪深300 ERP", "—", "数据缺失", "unknown"))
+            items.append(("pe", "沪深300 PE 分位", "—", "数据缺失", "unknown"))
         if erp_s:
-            items.append(("中证1000 ERP", fmt(erp_s["erp"], "%", 2, True),
+            items.append(("erp_s", "中证1000 ERP", fmt(erp_s["erp"], "%", 2, True),
                           f"PE {fmt(erp_s['pe'])}（{_pct_s(erp_s['pe_pct'])}）· "
                           f"ERP {_pct_s(erp_s['erp_pct'])}（3年 {_pct_s(erp_s['erp_pct_3y'])}）",
                           worst_of(grade_low_bad(erp_s["erp_pct"], "erp_pct"),
                                    grade_low_bad(erp_s["erp_pct_3y"], "erp_pct_3y"))))
         else:
-            items.append(("中证1000 ERP", "—", "数据缺失", "unknown"))
+            items.append(("erp_s", "中证1000 ERP", "—", "数据缺失", "unknown"))
     else:
-        items.append(("均线广度",
+        items.append(("ma20_60", "均线广度",
                       f"{fmt(ma20, '%', 1)} / {fmt(ma60, '%', 1)}",
                       f"MA20 / MA60 · 样本 {br.get('valid60', '—')} 只 · as-of {br.get('as_of', '—')}",
                       worst_of(grade_low_bad(ma20, "ma20"), grade_low_bad(ma60, "ma60"))))
-        items.append(("大小盘相对", fmt(style20, "%", 2, True),
+        items.append(("style20", "大小盘相对", fmt(style20, "%", 2, True),
                       "中证1000 ÷ 沪深300 · 20 日变化",
                       grade_low_bad(style20, "style20")))
-        items.append(("微盘相对", fmt(micro20, "%", 2, True),
+        items.append(("micro20", "微盘相对", fmt(micro20, "%", 2, True),
                       "中证2000 ÷ 沪深300 · 20 日变化（暴跌=踩踏 / 暴涨=拥挤）",
                       grade_band(micro20, "micro20")))
 
     rows = ""
-    for name, val, note, ilv in items:
+    for _k, name, val, note, ilv in items:
         tip = TIP.get(name)
         tip_html = (f'<span class="tip"><span class="tip-i">?</span>'
                     f'<span class="tip-b"><b>{tip[0]}</b><br><span class="k">{tip[1]}</span></span></span>'
                     if tip else "")
+        # 5 日 / 20 日变化：一律收盘口径，且**数据缺失时不显示**——
+        # 否则会出现「两融余额占比 数据缺失，但 Δ5d ↑+0.05pp」这种自相矛盾。
+        _dd = DELTAS.get(_k) or {}
+        _dline = ""
+        if ilv != "unknown" and (_dd.get("d5") or _dd.get("d20")):
+            _l5, _l20 = ("较前 5 日", "较 20 日前") if _k == "rz5d" else ("Δ5d", "Δ20d")
+            _dtxt = join_deltas(_dd.get("d5", ""), _dd.get("d20", ""), _l5, _l20)
+            if _dtxt:
+                _dline = f'<div class="li-delta">{_dtxt}</div>'
+        # 跌停家数 / 均线广度没有免费历史序列，只能靠每日快照归档一期期长出来。
+        # 归档不足时明说「还差几期」，而不是让这两行莫名其妙地空着。
+        elif ilv != "unknown" and _k in ("dt", "ma20_60"):
+            _have = len([h for h in STATE_HIST if (h.get("vals") or {}).get(
+                "dt" if _k == "dt" else "ma60") is not None])
+            _need = 6 - _have          # 6 期才够算 Δ5d（21 期才够 Δ20d）
+            if _need > 0:
+                note = note + f' · <span class="lb">Δ 需 {_need} 期归档</span>'
         rows += (f'<div class="li"><div class="li-top">'
                  f'<span class="li-name"><span class="led led-{ilv}"></span>{name}{tip_html}</span>'
                  f'<span class="li-val">{val}</span></div>'
-                 f'<div class="li-note">{note}</div></div>')
+                 f'<div class="li-note">{note}</div>{_dline}</div>')
 
     # 红利相对强度：只做「风格读数」，不进红黄绿，所以单独放在卡片页脚而不是当成一行判定项
     # （进了判级就会和广度重复计分：红利强的成因本来就是市场弱）。
