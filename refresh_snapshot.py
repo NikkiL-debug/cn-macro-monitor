@@ -56,9 +56,11 @@ def main() -> int:
         f"均线广度≥{MIN_BREADTH}只": int(br.get("ok") or 0) >= MIN_BREADTH,
         "涨跌停池": lim.get("zt") is not None or lim.get("dt") is not None,
     }
-    # zz2000（微盘）只是加分项：缺了只影响「微盘相对」一项，不该让整份快照作废
-    if not idx_ok.get("zz2000"):
-        print("  WARN  中证2000 缺失 —— 微盘相对强度将置灰")
+    # zz2000（微盘）/ div（红利）只是加分项：缺了分别只影响「微盘相对」与「红利读数」，
+    # 不该让整份快照作废
+    for _k, _what in (("zz2000", "微盘相对强度"), ("div", "红利相对强度")):
+        if not idx_ok.get(_k):
+            print(f"  WARN  指数 {_k} 缺失 —— {_what} 将置灰")
 
     print("=" * 56)
     print(f"快照完成，耗时 {el:.1f}s")

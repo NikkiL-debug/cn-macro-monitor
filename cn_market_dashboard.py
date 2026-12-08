@@ -81,6 +81,10 @@ TH = {
     "micro20":     {"lo_warn": -8.0, "lo_crit": -13.0, "hi_warn": 9.0, "hi_crit": 12.5},
     "amt_ratio":   {"warn": 1.25,   "crit": 1.45},    # 全A成交额 / 20 日均值（p92 / p98）
     "amt_dry":     {"warn": 0.80,   "crit": 0.70},    # 地量（p10 / p1），越低越差
+    # 红利相对沪深300 的 20 日强度。实测 p25 -1.70 / p50 +0.07 / p75 +1.79，
+    # 所以 |x| < 1.7 属于噪声，不能叫「红利占优」。这一项只用于判断资金去向，不判红黄绿：
+    # 红利强弱的成因是「市场弱」，它是结果不是原因，进判级会与广度重复计分。
+    "div20":       {"band": 1.7},
 }
 
 LAYER_META = {
@@ -328,7 +332,7 @@ def load_data(force_refresh: bool = False) -> dict:
     if snap is None:
         with st.spinner("首次运行：正在抓取数据（约 3–5 分钟，之后会走快照秒开）…"):
             snap = D.build_snapshot()
-    idx = {k: _read_csv(f"idx_{k}") for k in ("hs300", "zz1000", "all_a", "zz2000")}
+    idx = {k: _read_csv(f"idx_{k}") for k in ("hs300", "zz1000", "all_a", "zz2000", "div")}
     return {
         "snap": snap,
         "idx": idx,
@@ -679,22 +683,48 @@ def decide(M: dict) -> dict:
         # 20 日相对强度给出具体方向，并说明它是「少亏」还是「进攻」。
         color = "#3b82f6"
         trig.append("mixed")
-        _s, _m = M.get("style20"), M.get("micro20")
+        _s, _m, _dv = M.get("style20"), M.get("micro20"), M.get("div20")
         _st = style_state(_s, _m)
+        _ds = div_state(_dv)
         trig.append(f"mixed_{_st or 'none'}")
         _s_txt = fmt(_s, "%", 1, True)
         _m_txt = fmt(_m, "%", 1, True)
+        _d_txt = fmt(_dv, "%", 1, True)
         if _st == "large":
             title = "结构分化 → 减配小盘/微盘，大盘权重相对占优，仓位不动"
-            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}——资金在向大盘权重集中。"
-                      f"但 MA60 广度只有 {fmt(ma60, '%', 1)}——这是防御性抱团，不是普涨行情；"
-                      "A 股这个位置通常由红利/银行承接（本页没直接测红利强弱，属经验推断）。"
-                      "所以减配小盘是「少亏」，不是「找进攻方向」。")
+            if _ds == "strong":
+                _flow = (f"红利同时跑赢沪深300 {_d_txt}，资金是在做<b>防御性切换</b>"
+                         "（从高波动小盘搬到低波动红利），不是普涨行情。")
+                _tail = "所以减配小盘是「少亏」，进攻方向要等红利也开始跑输时才出现。"
+            elif _ds == "weak":
+                _flow = (f"但红利也在跑输沪深300 {_d_txt}——这不是防御性切换，"
+                         "而是<b>连防御资产都在被卖</b>，属于无差别降风险。")
+                _tail = "这种组合比单纯的大小盘分化更差：减配小盘之后也没有安全的替代品，"
+                _tail += "宁可留现金，别急着换到红利去接。"
+            elif _ds == "flat":
+                _flow = (f"红利只是微幅抗跌（相对沪深300 {_d_txt}，落在 ±"
+                         f"{TH['div20']['band']:.1f}% 的噪声带内），"
+                         "没有证据表明资金在主动转向红利。")
+                _tail = ("所以这更像<b>小盘单边失血</b>，而不是资金找到新方向；"
+                         "减配小盘是「少亏」，但别把红利当成接力棒去追。")
+            else:
+                _flow = "红利数据缺失，无法判断资金是转向防御还是无差别抛售。"
+                _tail = "所以减配小盘是「少亏」，不是「找进攻方向」。"
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}。"
+                      f"{_flow}MA60 广度只有 {fmt(ma60, '%', 1)}，扩散度有限。{_tail}")
             chips = [("减配小盘/微盘", "amber"), ("大盘权重占优", "green"), ("仓位不动", "green")]
+            if _ds == "weak":
+                chips = [("减配小盘/微盘", "amber"), ("红利也在跌", "red"), ("宁可留现金", "amber")]
         elif _st == "small":
             title = "结构分化 → 小盘/微盘占优，但别在拥挤处加仓"
-            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}——资金在小盘里。"
-                      f"但 MA60 广度只有 {fmt(ma60, '%', 1)}，扩散度有限——"
+            _flow = (f"红利相对沪深300 {_d_txt}，" +
+                     ("资金明显在从红利搬向小盘，风险偏好在抬升。"
+                      if _ds == "weak" else
+                      "红利没有明显失血，说明这还不是一轮全面的风险偏好抬升。"
+                      if _ds == "flat" else
+                      "但红利同时跑赢，小盘与红利一起强、只有大盘权重弱，结构很拧巴。"))
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}。"
+                      f"{_flow}MA60 广度只有 {fmt(ma60, '%', 1)}，扩散度有限——"
                       "小盘占优却不普涨，说明是存量资金在窄赛道里挤，别在已经涨上去的位置加仓。")
             chips = [("小盘占优", "green"), ("防拥挤", "amber"), ("仓位不动", "green")]
         elif _st == "mixed":
@@ -847,6 +877,26 @@ style_series = _rel20("zz1000")
 style20 = float(style_series.iloc[-1]) if style_series is not None else None
 micro_series = _rel20("zz2000")
 micro20 = float(micro_series.iloc[-1]) if micro_series is not None else None
+# 红利相对沪深300：与规模因子正交（实测相关 0.03），用来区分「防御性抱团」与「无差别抛售」
+div_series = _rel20("div")
+div20 = float(div_series.iloc[-1]) if div_series is not None else None
+
+
+def div_state(v) -> str | None:
+    """红利相对强度的三分档：|x| < band 只算噪声。
+
+    实测 p25 = -1.70%、p75 = +1.79%，所以「红利跑赢 0.9%」并不构成
+    「资金转向红利」的证据——上一版把这种情形写成「红利/银行承接」，
+    是把噪声当信号了。
+    """
+    if v is None:
+        return None
+    band = TH["div20"]["band"]
+    if v >= band:
+        return "strong"
+    if v <= -band:
+        return "weak"
+    return "flat"
 
 # --- 5.6 成交额强度（中证全指 = 全 A 5100+ 只）---
 alla = idx.get("all_a")
@@ -894,7 +944,7 @@ M = {
     "y10": y10_shown,
     "erp_s": erp_s,
     "ma20": ma20, "ma60": ma60,
-    "style20": style20, "micro20": micro20,
+    "style20": style20, "micro20": micro20, "div20": div20,
     "idx20_chg": idx20_chg,
 }
 DEC = decide(M)
@@ -954,10 +1004,23 @@ _lag_days = weekdays_between(_snap_day, expected_snapshot_date(now_cn)) if _snap
 _stale = bool(_lag_days is not None and _lag_days >= 2)
 _lag_soft = bool(_lag_days is not None and _lag_days == 1)
 
-# 盘中快照：Actions 的 cron 在 19:20 / 21:10，但手动 workflow_dispatch 可能在盘中触发，
-# 那时涨停池与成交额都是**盘中数**。不标注就会被当成当日收盘读——2026-12-08 10:56
-# 就真出现过一次（涨停 60 家、跌停 7 家）。中证指数不返回当日盘中行，所以会出现
-# 「指数/成交额是昨收、涨跌停是今日盘中」这种混口径，必须显式说出来。
+# 指数数据的 as-of：抓取日期天天变，指数 as-of 才是"这批行情走到哪一天"。
+# 下面的口径一致性判定与两融滞后判定都用它当基准。
+_idx_asof = max((df["date"].iloc[-1].date() for df in idx.values()
+                 if df is not None and not df.empty), default=None)
+
+# 快照内部口径不一致：涨跌停池取的是"今天"，而指数/成交额要等中证 18:00 后才更新。
+# 2026-12-08 10:56 那次手动触发就是典型（涨停 60 家是盘中数、指数还是 12-07）。
+# 判据用**两个 as-of 谁更新**，而不是"抓取时刻是否在盘中"——15:05 抓的时候
+# 涨跌停已经是收盘数，说"盘中数"就是错的，但"两者不是同一天"依然成立。
+_lim_asof = None
+try:
+    _ld = str((snap.get("limits") or {}).get("date") or "")
+    if len(_ld) == 8:
+        _lim_asof = date(int(_ld[:4]), int(_ld[4:6]), int(_ld[6:8]))
+except Exception:
+    _lim_asof = None
+_asof_gap = bool(_lim_asof and _idx_asof and _lim_asof > _idx_asof)
 _intraday = False
 try:
     _intraday = (_snap_dt.weekday() < 5
@@ -965,11 +1028,7 @@ try:
 except Exception:
     _intraday = False
 
-# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"。
-# 比较基准是**指数数据的 as-of**，不是快照文件的抓取日期——抓取日期天天变，
-# 指数 as-of 才是"这批行情走到哪一天"。
-_idx_asof = max((df["date"].iloc[-1].date() for df in idx.values()
-                 if df is not None and not df.empty), default=None)
+# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"
 _mg_asof = mg_v["as_of"] if mg_v else None
 _mg_lag = ((_idx_asof - _mg_asof).days if (_idx_asof and _mg_asof) else None)
 
@@ -1028,12 +1087,13 @@ elif _lag_soft:
         unsafe_allow_html=True,
     )
 
-if _intraday:
+if _asof_gap:
+    _extra = (f"（抓取时刻 <b>{_snap_dt.strftime('%H:%M')}</b> 在盘中，涨停家数还会变）"
+              if _intraday else "")
     st.markdown(
-        f'<div class="stale-bar">⚠ 本快照抓于 <b>{_snap_dt.strftime("%m-%d %H:%M")}</b> 盘中 —— '
-        f'涨停 <b>{zt if zt is not None else "—"}</b> 家、跌停 '
-        f'<b>{dt if dt is not None else "—"}</b> 家都是<b>盘中数，不是收盘数</b>；'
-        f'指数与成交额仍是上一交易日收盘。收盘数据由 19:20 后的 Actions 覆盖</div>',
+        f'<div class="stale-bar">⚠ 快照口径不一致：涨停/跌停取 <b>{_lim_asof}</b>，'
+        f'指数与成交额取 <b>{_idx_asof}</b>——两者不是同一天{_extra}。'
+        f'中证指数要 18:00 后才更新当日收盘，所以盘中/刚收盘触发的快照必然混口径</div>',
         unsafe_allow_html=True,
     )
 
@@ -1139,11 +1199,25 @@ def render_layer(key: str) -> str:
                  f'<span class="li-val">{val}</span></div>'
                  f'<div class="li-note">{note}</div></div>')
 
+    # 红利相对强度：只做「风格读数」，不进红黄绿，所以单独放在卡片页脚而不是当成一行判定项
+    # （进了判级就会和广度重复计分：红利强的成因本来就是市场弱）。
+    foot = ""
+    if key == "trend":
+        _ds = div_state(div20)
+        _dtxt = fmt(div20, "%", 2, True)
+        _dlabel = {"strong": "红利占优（防御）", "weak": "红利跑输（进攻）",
+                   "flat": "噪声带内"}.get(_ds, "数据缺失")
+        _dc = {"strong": "#f59e0b", "weak": "#10b981", "flat": "#94a3b8"}.get(_ds, "#64748b")
+        foot = (f'<div class="li-note" style="padding-left:0;margin-top:9px;'
+                f'border-top:1px solid rgba(148,163,184,.08);padding-top:7px;">'
+                f'红利相对沪深300（20日）<b style="color:{_dc};">{_dtxt}</b> · {_dlabel}'
+                f' · 风格读数，不判红黄绿（±{TH["div20"]["band"]:.1f}% 内只算噪声）</div>')
+
     return (f'<div class="layer-card" style="--acc:{meta["accent"]};">'
             f'<div class="lay-name">{meta["cn"]}</div>'
             f'<div class="lay-verdict" style="color:{LEVEL_HEX[lv]};">{meta["labels"][lv]}</div>'
             f'<div class="lay-sub">{meta["q"]}</div>'
-            f'<div class="lay-items">{rows}</div></div>')
+            f'<div class="lay-items">{rows}</div>{foot}</div>')
 
 
 st.markdown(

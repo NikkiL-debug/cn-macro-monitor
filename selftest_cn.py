@@ -24,7 +24,7 @@ import pandas as pd
 SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
-              "pct_rank", "fmt", "_pct_s", "decide", "style_state",
+              "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
@@ -73,7 +73,7 @@ print("[1] 阈值真源完整性")
 print("=" * 64)
 for k in ("rzyezb", "rzjme5", "rzjme5_out", "rz_buy", "zt", "dt",
           "erp_pct", "erp_pct_3y", "pe_pct", "ma20", "ma60", "style20",
-          "micro20", "amt_ratio", "amt_dry"):
+          "micro20", "amt_ratio", "amt_dry", "div20"):
     check(f"TH 含 {k}", k in TH, True)
 
 LOW_BAD = {"erp_pct", "erp_pct_3y", "ma20", "ma60", "style20", "amt_dry", "rzjme5_out"}
@@ -376,6 +376,35 @@ check_true("标题说「别押单一风格」", "别押单一风格" in r["title
 
 # 两侧都缺时 trend 层有 2 项 unknown -> 会走 data_gap 而不是「结构分化」。
 # 这才是对的：没有大小盘数据就不该硬给结构建议。
+print()
+print("=" * 64)
+print("[16b] 红利相对强度：只做风格读数，且必须识别噪声带")
+print("=" * 64)
+ds = ns["div_state"]
+check("+3.0% -> 红利占优", ds(3.0), "strong")
+check("+0.92% -> 噪声带内（不能叫占优）", ds(0.92), "flat")
+check("0 -> 噪声带内", ds(0.0), "flat")
+check("-3.0% -> 红利跑输", ds(-3.0), "weak")
+check("-1.7% 边界算跑输", ds(-1.7), "weak")
+check("+1.69% 仍是噪声", ds(1.69), "flat")
+check("缺失 -> None", ds(None), None)
+
+r = decide(mk(style20=-6.56, micro20=-7.90, div20=3.2, ma60=48.0))
+check_true("小盘双弱 + 红利占优 -> 说「防御性切换」", "防御性切换" in r["detail"])
+check("红利占优 -> 不出现「无差别」", "无差别" in r["detail"], False)
+
+r = decide(mk(style20=-6.56, micro20=-7.90, div20=-3.2, ma60=48.0))
+check_true("小盘双弱 + 红利也弱 -> 说「无差别降风险」", "无差别" in r["detail"])
+check_true("并提示宁可留现金", "现金" in r["detail"])
+
+r = decide(mk(style20=-6.56, micro20=-7.90, div20=0.92, ma60=48.0))
+check_true("红利在噪声带 -> 说「小盘单边失血」", "单边失血" in r["detail"])
+check("噪声带不许断言「资金在转向红利」", "资金是在做" in r["detail"], False)
+check_true("噪声带要明说「没有证据」", "没有证据" in r["detail"])
+
+r = decide(mk(style20=-6.56, micro20=-7.90, div20=None, ma60=48.0))
+check_true("红利缺失 -> 坦白说无法判断", "无法判断" in r["detail"])
+
 r = decide(mk(style20=None, micro20=None))
 check("大小盘/微盘双缺 -> 判数据不足，不给结构建议", "data_gap" in r["triggers"], True)
 check("双缺 -> 不出现 mixed_* 分支", any(t.startswith("mixed") for t in r["triggers"]), False)

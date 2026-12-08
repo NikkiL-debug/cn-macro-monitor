@@ -1,31 +1,34 @@
 {
-  "fetched_at": "2026-12-08 10:56:46",
+  "fetched_at": "2026-12-08 15:05:11",
   "index_ok": {
     "hs300": true,
     "zz500": true,
-    "zz1000": true
+    "zz1000": true,
+    "all_a": true,
+    "zz2000": true,
+    "div": true
   },
   "y10_ok": true,
   "margin_ok": true,
   "list_ok": true,
   "limits": {
     "date": "20261208",
-    "zt": 60,
-    "dt": 7,
+    "zt": 108,
+    "dt": 4,
     "tried": [
       "2026-12-08"
     ],
     "stale_days": 0
   },
   "breadth": {
-    "ma20_pct": 51.0,
-    "ma60_pct": 48.5,
-    "valid20": 200,
-    "valid60": 200,
+    "ma20_pct": 51.34,
+    "ma60_pct": 47.59,
+    "valid20": 187,
+    "valid60": 187,
     "tried": 200,
-    "ok": 200,
+    "ok": 187,
     "as_of": "2026-12-07",
-    "elapsed": 68.5
+    "elapsed": 41.5
   },
   "done": true
 }
