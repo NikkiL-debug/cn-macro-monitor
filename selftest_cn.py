@@ -25,7 +25,7 @@ SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
-              "parse_tencent_quote", "in_session", "rt_bar_html",
+              "parse_tencent_quote", "in_session", "rt_bar_html", "rt_state",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
@@ -448,6 +448,43 @@ check_true("涨用 up 类（红涨）", 'class="up"' in _h_close)
 check_true("成交额已换算成亿元", "14,889 亿" in _h_close)
 check_true("涨停家数带进条里", "涨停 <b>108</b>" in _h_close)
 check("空报价不崩", rb({}, "close", None, "15:36") != "", True)
+# 盘中：成交额是当日累计、涨跌停还在变，必须自己标出来，否则会被当成收盘口径读
+check_true("盘中成交额标「盘中累计」", "盘中累计" in _h_live)
+check("收盘口径不标「盘中累计」", "盘中累计" in _h_close, False)
+check_true("盘中涨跌停标「还在变」", "还在变" in _h_live)
+
+print()
+print("=" * 64)
+print("[16d] rt_state()：口径切换与节假日兜底")
+print("=" * 64)
+rs = ns["rt_state"]
+ns["fetch_rt_quotes"] = lambda: _q2
+ns["fetch_rt_limits"] = lambda: {"date": "20261208", "zt": 108, "dt": 4}
+check("周六 10:00 -> None", rs(datetime(2026, 12, 5, 10, 0))[0], None)
+check("周日 10:00 -> None", rs(datetime(2026, 12, 6, 10, 0))[0], None)
+check("09:29 未开盘 -> None", rs(datetime(2026, 12, 8, 9, 29))[0], None)
+check("10:30 -> live", rs(datetime(2026, 12, 8, 10, 30))[0], "live")
+check("午休 12:00 -> None", rs(datetime(2026, 12, 8, 12, 0))[0], None)
+check("15:00 收盘竞价 -> live", rs(datetime(2026, 12, 8, 15, 0))[0], "live")
+check("15:04 -> None（还没定盘价）", rs(datetime(2026, 12, 8, 15, 4))[0], None)
+check("15:05 -> close", rs(datetime(2026, 12, 8, 15, 5))[0], "close")
+check("20:00 -> close", rs(datetime(2026, 12, 8, 20, 0))[0], "close")
+check("live 模式带回报价", bool(rs(datetime(2026, 12, 8, 10, 30))[1]), True)
+
+# 节假日：涨停池给的是上一交易日 -> 不能拿上一交易日收盘冒充今天
+ns["fetch_rt_limits"] = lambda: {"date": "20261207", "zt": 51, "dt": 42}
+check("节假日盘中 -> None", rs(datetime(2026, 12, 8, 10, 30))[0], None)
+check("节假日收盘后 -> None", rs(datetime(2026, 12, 8, 16, 0))[0], None)
+
+# 报价源挂掉
+ns["fetch_rt_quotes"] = lambda: {}
+ns["fetch_rt_limits"] = lambda: {"date": "20261208", "zt": 108, "dt": 4}
+check("报价为空 -> None", rs(datetime(2026, 12, 8, 10, 30))[0], None)
+
+# 涨停池挂掉时不该连带把行情条也藏了（涨停家数是加分项，不是前提）
+ns["fetch_rt_quotes"] = lambda: _q2
+ns["fetch_rt_limits"] = lambda: None
+check("涨停池缺失仍给 live", rs(datetime(2026, 12, 8, 10, 30))[0], "live")
 
 IS = ns["in_session"]
 for hh, mm, want in ((9, 29, False), (9, 30, True), (11, 30, True), (11, 31, False),

@@ -1065,9 +1065,15 @@ def rt_bar_html(q: dict, mode: str, lp: dict | None, ts: str) -> str:
                   f'<span class="{cls}">{v["pct"]:+.2f}%</span></span>')
     meta = []
     if q.get(RT_CODES["all_a"]):
-        meta.append(f'全A成交额 <b>{q[RT_CODES["all_a"]]["amount_yi"]:,.0f} 亿</b>')
+        # 盘中是「当日累计」，拿它比 20 日**全天**均值的倍数必然偏低（半天量当然小），
+        # 会误读成地量。所以盘中只报累计额，倍数交给收盘后的判级去算。
+        _sfx = "（盘中累计）" if mode == "live" else ""
+        meta.append(f'全A成交额 <b>{q[RT_CODES["all_a"]]["amount_yi"]:,.0f} 亿</b>{_sfx}')
     if lp and lp.get("zt") is not None:
-        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>')
+        # 同理：涨停≥100 / 跌停≥60 是**收盘**经验阈值，盘中家数还在变（跌停常被撬板，
+        # 盘中数往往高于收盘数），所以盘中不并列阈值，只报家数。
+        _lsfx = "（盘中，还在变）" if mode == "live" else ""
+        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>{_lsfx}')
     meta.append(ts)
     tag = "实时" if mode == "live" else "今日收盘"
     tail = "仅展示，判级仍用收盘口径" if mode == "live" else "已收盘，判级仍用快照口径"
@@ -1075,41 +1081,52 @@ def rt_bar_html(q: dict, mode: str, lp: dict | None, ts: str) -> str:
             f'<span class="rt-meta">{" · ".join(meta)} ｜ {tail}</span></div>')
 
 
-# 模块级判断：现在是「盘中」「今日已收盘」还是「都不是」。
-# 只有前两种才去拉实时源，其余情况连请求都不发。
+def rt_state(now: datetime) -> tuple[str | None, dict, dict | None]:
+    """此刻该用哪种行情口径 -> (mode, quotes, limits)，mode ∈ {"live","close",None}。
+
+    必须是**纯判断、每次调用都重算**。st.fragment 每 60s 只重跑自己的函数体，
+    模块级变量冻结在页面加载那一刻；早先版本把口径判断放在模块级，结果页面从开盘
+    一直开到 15:00 之后时，in_session 变 False、fragment 直接 return，
+    行情条整条消失，而且永远不会自己变成「今日收盘」——只能手动刷新页面。
+    """
+    if now.weekday() >= 5:
+        return None, {}, None
+    if in_session(now):
+        q = fetch_rt_quotes()
+        if not q:
+            return None, {}, None
+        lp = fetch_rt_limits()
+        # 节假日兜底：涨停池给的日期不是今天，说明今天没开盘
+        # （腾讯此时返回的是上一交易日的快照，当「实时」展示就是假的）。
+        if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
+            return None, {}, None
+        return "live", q, lp
+    hm = now.hour * 100 + now.minute
+    if hm >= 1505:
+        # 15:00 收盘集合竞价结束后，腾讯返回的就是官方收盘价。
+        # 用涨停池日期确认今天真的是交易日——节假日那天拿到的仍是上一交易日收盘。
+        q, lp = fetch_rt_quotes(), fetch_rt_limits()
+        if q and lp and lp.get("date") == now.strftime("%Y%m%d"):
+            return "close", q, lp
+    return None, {}, None
+
+
 _now_rt = datetime.now(CN_TZ)
-_rt_mode: str | None = None
-_rt_q: dict = {}
-_rt_lp: dict | None = None
-if _now_rt.weekday() < 5:
-    _hm = _now_rt.hour * 100 + _now_rt.minute
-    if in_session(_now_rt):
-        _rt_q = fetch_rt_quotes()
-        if _rt_q:
-            _rt_mode = "live"
-    elif _hm >= 1505:
-        # 15:05 之后当日收盘价已定（15:00 收盘集合竞价结束）。
-        # 用涨停池的日期确认今天真的是交易日——法定节假日那天腾讯返回的是
-        # 上一交易日的收盘，直接拿来当「今日收盘」就是假的。
-        _q = fetch_rt_quotes()
-        _lp = fetch_rt_limits()
-        if _q and _lp and _lp.get("date") == _now_rt.strftime("%Y%m%d"):
-            _rt_q, _rt_lp, _rt_mode = _q, _lp, "close"
+_rt_mode, _rt_q, _rt_lp = rt_state(_now_rt)
 
 
 @st.fragment(run_every=60)
-def render_realtime_live() -> None:
-    """盘中每 60s 只重跑这一小块，不动整页。"""
+def render_realtime() -> None:
+    """顶部行情条：盘中每 60s 重跑一次，15:00 后自动切成「今日收盘」。
+
+    只重跑这一小块，不动整页，所以不会连带重算三层判级。
+    """
     now = datetime.now(CN_TZ)
-    if not in_session(now):
+    mode, q, lp = rt_state(now)
+    if not mode:
         return
-    q = fetch_rt_quotes()
-    if not q:
-        return
-    lp = fetch_rt_limits()
-    if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
-        return
-    st.markdown(rt_bar_html(q, "live", lp, now.strftime("%H:%M:%S")), unsafe_allow_html=True)
+    ts = now.strftime("%H:%M:%S") if mode == "live" else now.strftime("%H:%M")
+    st.markdown(rt_bar_html(q, mode, lp, ts), unsafe_allow_html=True)
 
 
 # =========================================================
@@ -1230,10 +1247,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-render_realtime_live()
-if _rt_mode == "close":
-    st.markdown(rt_bar_html(_rt_q, "close", _rt_lp, _now_rt.strftime("%H:%M")),
-                unsafe_allow_html=True)
+render_realtime()
 
 # --- 数据新鲜度：按「应到快照的工作日」判断，不再用固定的 30 小时 ---
 if _stale:
@@ -1493,6 +1507,11 @@ zz_c, zz_chg, zz_d = idx_last("zz1000")
 #   而指数点位只出现在 KPI 一格，改了零副作用，且它是用户一眼就觉得「滞后」的那格。
 _hs_sub = f"as-of {hs_d}" if hs_d else ""
 _zz_sub = "小盘代表"
+if _rt_mode == "live":
+    # 盘中这两格仍是**昨收**（判级口径），必须显式说明，否则它和顶部行情条的
+    # 实时点位并排就是两个数——用户只会读成「看板自己都算不清」。
+    _hs_sub = f"昨收 {hs_d} · 实时见顶部" if hs_d else "实时见顶部"
+    _zz_sub = "小盘代表 · 实时见顶部"
 if _rt_mode == "close":
     _q_hs = _rt_q.get(RT_CODES["hs300"])
     _q_zz = _rt_q.get(RT_CODES["zz1000"])
