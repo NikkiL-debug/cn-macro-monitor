@@ -910,9 +910,24 @@ _lag_days = weekdays_between(_snap_day, expected_snapshot_date(now_cn)) if _snap
 _stale = bool(_lag_days is not None and _lag_days >= 2)
 _lag_soft = bool(_lag_days is not None and _lag_days == 1)
 
-# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"
+# 盘中快照：Actions 的 cron 在 19:20 / 21:10，但手动 workflow_dispatch 可能在盘中触发，
+# 那时涨停池与成交额都是**盘中数**。不标注就会被当成当日收盘读——2026-12-08 10:56
+# 就真出现过一次（涨停 60 家、跌停 7 家）。中证指数不返回当日盘中行，所以会出现
+# 「指数/成交额是昨收、涨跌停是今日盘中」这种混口径，必须显式说出来。
+_intraday = False
+try:
+    _intraday = (_snap_dt.weekday() < 5
+                 and (9, 30) <= (_snap_dt.hour, _snap_dt.minute) < (15, 0))
+except Exception:
+    _intraday = False
+
+# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"。
+# 比较基准是**指数数据的 as-of**，不是快照文件的抓取日期——抓取日期天天变，
+# 指数 as-of 才是"这批行情走到哪一天"。
+_idx_asof = max((df["date"].iloc[-1].date() for df in idx.values()
+                 if df is not None and not df.empty), default=None)
 _mg_asof = mg_v["as_of"] if mg_v else None
-_mg_lag = (_snap_day - _mg_asof).days if (_snap_day and _mg_asof) else None
+_mg_lag = ((_idx_asof - _mg_asof).days if (_idx_asof and _mg_asof) else None)
 
 # ---- 侧边栏：数据来源与刷新（默认收起，不干扰访客）----
 with st.sidebar:
@@ -966,6 +981,15 @@ elif _lag_soft:
     st.markdown(
         f'<div class="lag-note">今日快照尚未生成（Actions 19:20 起跑）· 当前展示 <b>{_fetch_at}</b> 的收盘数据'
         f' · 若今日休市则属正常</div>',
+        unsafe_allow_html=True,
+    )
+
+if _intraday:
+    st.markdown(
+        f'<div class="stale-bar">⚠ 本快照抓于 <b>{_snap_dt.strftime("%m-%d %H:%M")}</b> 盘中 —— '
+        f'涨停 <b>{zt if zt is not None else "—"}</b> 家、跌停 '
+        f'<b>{dt if dt is not None else "—"}</b> 家都是<b>盘中数，不是收盘数</b>；'
+        f'指数与成交额仍是上一交易日收盘。收盘数据由 19:20 后的 Actions 覆盖</div>',
         unsafe_allow_html=True,
     )
 
