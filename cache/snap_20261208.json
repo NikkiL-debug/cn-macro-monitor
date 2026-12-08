@@ -1,0 +1,31 @@
+{
+  "fetched_at": "2026-12-08 08:35:47",
+  "index_ok": {
+    "hs300": true,
+    "zz500": true,
+    "zz1000": true
+  },
+  "y10_ok": true,
+  "margin_ok": true,
+  "list_ok": true,
+  "limits": {
+    "date": "20261208",
+    "zt": 51,
+    "dt": 42,
+    "tried": [
+      "2026-12-08"
+    ],
+    "stale_days": 0
+  },
+  "breadth": {
+    "ma20_pct": 51.5,
+    "ma60_pct": 48.0,
+    "valid20": 200,
+    "valid60": 200,
+    "tried": 200,
+    "ok": 200,
+    "as_of": "2026-12-07",
+    "elapsed": 46.6
+  },
+  "done": true
+}
