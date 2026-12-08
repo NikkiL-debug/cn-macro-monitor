@@ -1677,6 +1677,10 @@ _COMMON = dict(
 )
 _GRID = dict(gridcolor="rgba(148,163,184,.10)", zeroline=False)
 _LAYOUT = dict(**_COMMON, height=290, xaxis=_GRID, yaxis=_GRID)
+# 滚轮缩放 + 双击还原（plotly 默认双击就是 reset）。工具栏仍然隐藏，避免四张图各挂一排按钮。
+# 代价：光标停在图上时滚轮会缩放图表而不是滚动页面——这是开启 scrollZoom 的必然副作用，
+# 所以图上方给了一行提示，且双击即可还原到 PLOT_START 起的固定区间。
+_CFG = {"displayModeBar": False, "scrollZoom": True, "doubleClick": "reset"}
 
 
 def _clip(sr):
@@ -1704,6 +1708,8 @@ def _fix_axis(fig):
 
 
 st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
+st.caption(f"四张图共用 {PLOT_START:%Y-%m} 起的 X 轴，按 ①→④ 顺序读。"
+           "**鼠标滚轮可缩放、双击还原**（光标停在图上时滚轮作用于图表，不滚动页面）。")
 c1, c2 = st.columns(2)
 
 # ---- 1. 成交额强度：先确认「有没有钱」 ----
@@ -1718,7 +1724,7 @@ with c1:
         fig.update_layout(title=dict(text="① 全A成交额强度（中证全指 ÷ 20 日均值）",
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
         fig.update_yaxes(ticksuffix="x")
-        st.plotly_chart(_fix_axis(fig), width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
         _amt_head = (f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}，成交额 {amt_yi:,.0f} 亿）。"
                      if amt_yi is not None
                      else f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}）。")
@@ -1752,7 +1758,7 @@ with c2:
                                          line=dict(color="#a78bfa", width=1.2, dash="dot")))
             fig.update_layout(title=dict(text=f"② 大小盘 / 微盘走势（{PLOT_START:%Y-%m} 起，起点归一 100）",
                                          font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
-            st.plotly_chart(_fix_axis(fig), width="stretch", config={"displayModeBar": False})
+            st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
             st.caption(f"20 日：小盘 {fmt(style20, '%', 1, True)}、微盘 {fmt(micro20, '%', 1, True)}。"
                        "**看什么**：只看三条线有没有张开、谁在下面——分叉=风格在切换，收敛=同涨同跌。"
                        "小盘与微盘同时跑输时，「指数没跌」不代表持仓没亏；"
@@ -1776,7 +1782,7 @@ with c3:
         fig.update_layout(title=dict(text="③ 融资余额 ÷ 流通市值（存量杠杆）",
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
         fig.update_yaxes(ticksuffix="%")
-        st.plotly_chart(_fix_axis(fig), width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
         st.caption(f"存量占比 {fmt(mg_v['rzyezb'], '%')}（{_pct_s(mg_v['rzyezb_pct'])}）；"
                    f"流量温度计 融资买入占比 {fmt(rz_buy, '%')}（{_pct_s(rz_buy_pct)}，"
                    f"{TH['rz_buy']['warn']:.1f}/{TH['rz_buy']['crit']:.1f} 为偏高/过热）。"
@@ -1811,7 +1817,7 @@ with c4:
         fig.update_xaxes(**_GRID)
         fig.update_yaxes(**_GRID, ticksuffix="%", row=1, col=1)
         fig.update_yaxes(**_GRID, ticksuffix="x", row=2, col=1)
-        st.plotly_chart(_fix_axis(fig), width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
         _rate_gap = erp_h["erp"] - erp_h["erp_at_med_y10"]
         st.caption(
             f"当前 ERP {erp_h['erp']:+.2f}%（全历史 {_pct_s(erp_h['erp_pct'])}、"
