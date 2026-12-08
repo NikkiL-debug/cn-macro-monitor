@@ -83,8 +83,14 @@ def today_cn() -> date:
 # =========================================================
 # 1. 指数行情 + 滚动 PE（中证官网）
 # =========================================================
-INDEX_CODES = {"hs300": "000300", "zz500": "000905", "zz1000": "000852"}
-INDEX_NAMES = {"hs300": "沪深300", "zz500": "中证500", "zz1000": "中证1000"}
+# all_a = 中证全指（000985），5100+ 只，是「全 A 成交额」最干净的公开口径：
+#   上证综指只有沪市、深证成指只有 500 只，都没法代表全市场；
+#   而沪深300 会被国家队 ETF 扫货顶到 2x，用它判情绪高潮会系统性误判。
+# zz2000 = 中证2000（932000），微盘代表，用于捕捉 2024-01 那种微盘流动性踩踏。
+INDEX_CODES = {"hs300": "000300", "zz500": "000905", "zz1000": "000852",
+               "all_a": "000985", "zz2000": "932000"}
+INDEX_NAMES = {"hs300": "沪深300", "zz500": "中证500", "zz1000": "中证1000",
+               "all_a": "中证全指", "zz2000": "中证2000"}
 
 
 def fetch_index_history(code: str, start: str = "20160101", end: str | None = None) -> pd.DataFrame | None:
@@ -147,7 +153,11 @@ def fetch_cn10y(years: range | None = None) -> pd.DataFrame | None:
 # 3. 两融（东财 datacenter，2010 至今）
 # =========================================================
 def fetch_margin(pages: int = 12, page_size: int = 500) -> pd.DataFrame | None:
-    """返回 DataFrame[date, rzye, rzjme, rzyezb, ltsz]，金额单位：元。"""
+    """返回 DataFrame[date, rzye, rzjme, rzyezb, ltsz, rzmre]，金额单位：元。
+
+    rzmre = 融资买入额。存量占比（rzyezb）2016 年后被流通市值扩容摊平在 2.0–2.6%，
+    几乎摸不到过热线；rzmre ÷ 全A成交额才是灵敏的短线情绪流量指标。
+    """
     url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
     rows = []
     for p in range(1, pages + 1):
@@ -171,10 +181,14 @@ def fetch_margin(pages: int = 12, page_size: int = 500) -> pd.DataFrame | None:
         return None
     df = pd.DataFrame(rows)
     df["date"] = pd.to_datetime(df["DIM_DATE"])
-    for c in ("RZYE", "RZJME", "RZYEZB", "LTSZ"):
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df[["date", "RZYE", "RZJME", "RZYEZB", "LTSZ"]].rename(
-        columns={"RZYE": "rzye", "RZJME": "rzjme", "RZYEZB": "rzyezb", "LTSZ": "ltsz"})
+    for c in ("RZYE", "RZJME", "RZYEZB", "LTSZ", "RZMRE"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        else:
+            df[c] = pd.NA
+    df = df[["date", "RZYE", "RZJME", "RZYEZB", "LTSZ", "RZMRE"]].rename(
+        columns={"RZYE": "rzye", "RZJME": "rzjme", "RZYEZB": "rzyezb",
+                 "LTSZ": "ltsz", "RZMRE": "rzmre"})
     return df.dropna(subset=["date"]).drop_duplicates("date").sort_values("date").reset_index(drop=True)
 
 

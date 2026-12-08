@@ -47,13 +47,18 @@ def main() -> int:
     lim = snap.get("limits") or {}
 
     checks = {
-        "指数(中证)": all(idx_ok.get(k) for k in ("hs300", "zz500", "zz1000")),
+        # all_a（中证全指）必须齐：成交额强度与融资买入占比都依赖它，
+        # 缺了它趋势层会静默掉到 unknown，而不是报错。
+        "指数(中证)": all(idx_ok.get(k) for k in ("hs300", "zz500", "zz1000", "all_a")),
         "10Y国债(中债)": bool(snap.get("y10_ok")),
         "两融(东财)": bool(snap.get("margin_ok")),
         "全A列表(新浪)": bool(snap.get("list_ok")),
         f"均线广度≥{MIN_BREADTH}只": int(br.get("ok") or 0) >= MIN_BREADTH,
         "涨跌停池": lim.get("zt") is not None or lim.get("dt") is not None,
     }
+    # zz2000（微盘）只是加分项：缺了只影响「微盘相对」一项，不该让整份快照作废
+    if not idx_ok.get("zz2000"):
+        print("  WARN  中证2000 缺失 —— 微盘相对强度将置灰")
 
     print("=" * 56)
     print(f"快照完成，耗时 {el:.1f}s")

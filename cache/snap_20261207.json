@@ -3,7 +3,9 @@
   "index_ok": {
     "hs300": true,
     "zz500": true,
-    "zz1000": true
+    "zz1000": true,
+    "all_a": true,
+    "zz2000": true
   },
   "y10_ok": true,
   "margin_ok": true,

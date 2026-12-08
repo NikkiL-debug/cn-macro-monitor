@@ -2,7 +2,12 @@
 selftest_cn.py — 纯逻辑回归断言（不联网、不启 Streamlit）
 
 做法：从 cn_market_dashboard.py 里用 AST 抽出纯函数与常量，在桩环境里执行后断言。
-看板一改阈值或分级，这里立刻红。
+看板一改阈值、分级或行动条文案，这里立刻红。
+
+重点守三类回归（都是 2026-12 复盘里真实踩到的）：
+  A. 判级/文案遇到 None 不许崩 —— 旧版 mg_v 缺失 + 跌停潮会在 line 518 TypeError；
+  B. 两融净买入不许用 abs() —— 净流出 950 亿是踩踏，不是过热；
+  C. 放量涨停必须按位置分流 —— 低位是启动，高位才是高潮。
 
 跑：py selftest_cn.py
 """
@@ -10,13 +15,18 @@ from __future__ import annotations
 
 import ast
 import io
-from datetime import date
+import itertools
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+import pandas as pd
 
 SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 
-WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "worst_of", "pct_rank",
-              "_third_friday", "upcoming_events", "limit_stats"}
+WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
+              "pct_rank", "fmt", "_pct_s", "decide",
+              "_third_friday", "upcoming_events",
+              "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
 
 tree = ast.parse(io.open(SRC, encoding="utf-8").read())
@@ -31,14 +41,12 @@ for node in tree.body:
                 body_nodes.append(node)
 
 mod = ast.Module(body=body_nodes, type_ignores=[])
-# 注入依赖
-ns: dict = {}
-import pandas as pd  # noqa: E402
-
-ns["pd"] = pd
-ns["date"] = date
-ns["timedelta"] = __import__("datetime").timedelta
+ns: dict = {"pd": pd, "date": date, "datetime": datetime, "timedelta": timedelta}
 exec(compile(mod, "<extract>", "exec"), ns)
+
+missing = WANT_FUNCS - set(ns)
+if missing:
+    raise SystemExit(f"✗ 抽取失败，看板里找不到这些函数：{sorted(missing)}")
 
 fails, total = [], 0
 
@@ -52,62 +60,104 @@ def check(name, got, want):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}: {got!r}" + ("" if ok else f"  (期望 {want!r})"))
 
 
+def check_true(name, cond, hint=""):
+    check(name + (f"  [{hint}]" if hint else ""), bool(cond), True)
+
+
+TH = ns["TH"]
+gh, gl, gb, grz = ns["grade_high_bad"], ns["grade_low_bad"], ns["grade_band"], ns["grade_rz5d"]
+wo, fmt, ps, decide = ns["worst_of"], ns["fmt"], ns["_pct_s"], ns["decide"]
+
 print("=" * 64)
 print("[1] 阈值真源完整性")
 print("=" * 64)
-TH = ns["TH"]
-for k in ("rzyezb", "rzjme5", "zt", "dt", "erp_pct", "erp_buffer", "ma20", "ma60", "style20", "amt_ratio"):
+for k in ("rzyezb", "rzjme5", "rzjme5_out", "rz_buy", "zt", "dt",
+          "erp_pct", "erp_pct_3y", "pe_pct", "ma20", "ma60", "style20",
+          "micro20", "amt_ratio", "amt_dry"):
     check(f"TH 含 {k}", k in TH, True)
-# 方向一致性：所有 warn/crit 必须同向（warn 比 crit 宽松）
+
+LOW_BAD = {"erp_pct", "erp_pct_3y", "ma20", "ma60", "style20", "amt_dry", "rzjme5_out"}
 bad_dir = []
 for k, v in TH.items():
     if "warn" in v and "crit" in v:
         w, c = v["warn"], v["crit"]
-        if k in ("erp_pct", "erp_buffer", "ma20", "ma60", "style20"):
+        if k in LOW_BAD:
             if w <= c:
                 bad_dir.append(k)
-        else:
-            if w >= c:
-                bad_dir.append(k)
+        elif w >= c:
+            bad_dir.append(k)
 check("所有阈值 warn/crit 方向一致", bad_dir, [])
+check("erp_buffer 已移除（旧版 80bp 死阈值）", "erp_buffer" in TH, False)
 
 print()
 print("=" * 64)
-print("[2] 越高越差（杠杆占比 / 跌停 / 成交额）")
+print("[2] 越高越差（杠杆占比 / 融资买入占比 / 跌停 / 成交额过热 / PE 分位）")
 print("=" * 64)
-gh = ns["grade_high_bad"]
 check("两融 2.49% < warn 2.70", gh(2.49, "rzyezb"), "green")
 check("两融 2.75% 进黄区", gh(2.75, "rzyezb"), "yellow")
 check("两融 3.30% 越红线", gh(3.30, "rzyezb"), "red")
+check("融资买入 9.36% 温和", gh(9.36, "rz_buy"), "green")
+check("融资买入 10.9% 进黄区", gh(10.9, "rz_buy"), "yellow")
+check("融资买入 11.8% 越红线", gh(11.8, "rz_buy"), "red")
 check("跌停 20 家 < warn 30", gh(20, "dt"), "green")
 check("跌停 45 家 进黄区", gh(45, "dt"), "yellow")
 check("跌停 70 家 越红线", gh(70, "dt"), "red")
-check("成交额 1.15x < warn", gh(1.15, "amt_ratio"), "green")
-check("成交额 1.90x 越过热线", gh(1.90, "amt_ratio"), "red")
+check("全A成交额 0.96x < warn 1.25", gh(0.96, "amt_ratio"), "green")
+check("全A成交额 1.30x 进黄区", gh(1.30, "amt_ratio"), "yellow")
+check("全A成交额 1.50x 越过热线", gh(1.50, "amt_ratio"), "red")
+check("PE 分位 50 温和", gh(50, "pe_pct"), "green")
+check("PE 分位 78 进黄区", gh(78, "pe_pct"), "yellow")
+check("PE 分位 90 越红线", gh(90, "pe_pct"), "red")
 check("缺失 -> unknown", gh(None, "dt"), "unknown")
 
 print()
 print("=" * 64)
-print("[3] 越低越差（ERP 分位 / 缓冲 / 广度）")
+print("[3] 越低越差（ERP 分位 / 广度 / 地量）")
 print("=" * 64)
-gl = ns["grade_low_bad"]
 check("ERP 85 分位 > warn 35", gl(85, "erp_pct"), "green")
 check("ERP 30 分位 进黄区", gl(30, "erp_pct"), "yellow")
 check("ERP 15 分位 越红线", gl(15, "erp_pct"), "red")
-check("缓冲 606bp > warn 150", gl(606, "erp_buffer"), "green")
-check("缓冲 100bp 进黄区", gl(100, "erp_buffer"), "yellow")
-check("缓冲 60bp 越红线", gl(60, "erp_buffer"), "red")
+check("ERP 3年 61 分位 健康", gl(60.7, "erp_pct_3y"), "green")
+check("ERP 3年 30 分位 进黄区", gl(30, "erp_pct_3y"), "yellow")
+check("ERP 3年 12 分位 越红线", gl(12, "erp_pct_3y"), "red")
 check("MA60 48% 进黄区（warn 50）", gl(48.0, "ma60"), "yellow")
 check("MA60 30% 越红线", gl(30.0, "ma60"), "red")
 check("小盘 -5.56% 仍绿（warn -6）", gl(-5.56, "style20"), "green")
 check("小盘 -7% 进黄区", gl(-7.0, "style20"), "yellow")
 check("小盘 -12% 越红线", gl(-12.0, "style20"), "red")
+check("成交额 0.96x 非地量", gl(0.96, "amt_dry"), "green")
+check("成交额 0.75x 进地量黄区", gl(0.75, "amt_dry"), "yellow")
+check("成交额 0.60x 越地量红线", gl(0.60, "amt_dry"), "red")
 
 print()
 print("=" * 64)
-print("[4] worst_of 取最差 + unknown 不掩盖")
+print("[4] 两端都差（微盘相对：暴跌=踩踏 / 暴涨=拥挤）")
 print("=" * 64)
-wo = ns["worst_of"]
+check("微盘 -3% 正常", gb(-3.0, "micro20"), "green")
+check("微盘 -9% 进黄区", gb(-9.0, "micro20"), "yellow")
+check("微盘 -14% 踩踏红线", gb(-14.0, "micro20"), "red")
+check("微盘 +10% 进黄区（拥挤）", gb(10.0, "micro20"), "yellow")
+check("微盘 +13% 拥挤红线", gb(13.0, "micro20"), "red")
+check("微盘缺失 -> unknown", gb(None, "micro20"), "unknown")
+
+print()
+print("=" * 64)
+print("[5] 两融净买入方向（旧版 abs() 把踩踏误判成过热）")
+print("=" * 64)
+check("净流入 300 亿 温和", grz(300.0), "green")
+check("净流入 600 亿 进黄区", grz(600.0), "yellow")
+check("净流入 950 亿 过热红线", grz(950.0), "red")
+check("净流出 -300 亿 温和", grz(-300.0), "green")
+check("净流出 -600 亿 进黄区（去杠杆）", grz(-600.0), "yellow")
+check("净流出 -950 亿 红线（强平）", grz(-950.0), "red")
+check_true("abs 不再抹掉方向：+950 与 -950 都红、但 +300 与 -300 同绿",
+           grz(300.0) == grz(-300.0) == "green")
+check("缺失 -> unknown", grz(None), "unknown")
+
+print()
+print("=" * 64)
+print("[6] worst_of 取最差 + unknown 不掩盖")
+print("=" * 64)
 check("绿黄 -> 黄", wo("green", "yellow"), "yellow")
 check("绿黄红 -> 红", wo("green", "yellow", "red"), "red")
 check("红+unknown -> 红（unknown 不遮蔽真实风险）", wo("red", "unknown"), "red")
@@ -116,7 +166,20 @@ check("全绿 -> 绿", wo("green", "green", "green"), "green")
 
 print()
 print("=" * 64)
-print("[5] 分位计算")
+print("[7] 文案格式化：None 一律「—」，绝不抛异常")
+print("=" * 64)
+check("fmt(None)", fmt(None), "—")
+check("fmt(None, '%')", fmt(None, "%"), "—")
+check("fmt(2.5, '%')", fmt(2.5, "%"), "2.50%")
+check("fmt(-6.56, '%', 2, True)", fmt(-6.56, "%", 2, True), "-6.56%")
+check("fmt(165, ' 亿', 0, True)", fmt(165, " 亿", 0, True), "+165 亿")
+check("fmt(0.9555, 'x')", fmt(0.9555, "x"), "0.96x")
+check("_pct_s(None)", ps(None), "—")
+check("_pct_s(85.8)", ps(85.8), "86 分位")
+
+print()
+print("=" * 64)
+print("[8] 分位计算")
 print("=" * 64)
 pr = ns["pct_rank"]
 s = pd.Series([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
@@ -128,7 +191,7 @@ check("值 None -> None", pr(s, None), None)
 
 print()
 print("=" * 64)
-print("[6] A 股日历（期指交割 = 每月第三个周五）")
+print("[9] A 股日历（期指交割 = 每月第三个周五）")
 print("=" * 64)
 tf = ns["_third_friday"]
 check("2026-12 第三个周五", tf(2026, 12), date(2026, 12, 18))
@@ -147,17 +210,166 @@ check("含 LPR", "LPR 报价" in names, True)
 check("事件按日期升序", evs == sorted(evs, key=lambda x: x["date"]), True)
 check("天数非负", all(e["days"] >= 0 for e in evs), True)
 check("最多 6 条", len(evs) <= 6, True)
-# 12 月必有政治局会议与中央经济工作会议
 check("12 月含中央经济工作会议", "中央经济工作会议" in names, True)
 
 print()
 print("=" * 64)
-print("[7] 分级方向自洽（文档级断言）")
+print("[10] 快照新鲜度：周末 / 周一早盘不再误报过期")
+print("=" * 64)
+_prev, _exp, _wbd = ns["_prev_weekday"], ns["expected_snapshot_date"], ns["weekdays_between"]
+TZ = None
+check("周一的前一个工作日是周五", _prev(date(2026, 12, 7)), date(2026, 12, 4))
+check("周三的前一个工作日是周二", _prev(date(2026, 12, 9)), date(2026, 12, 8))
+# 周日 14:00 -> 应到快照 = 上周五
+check("周日应到快照 = 周五",
+      _exp(datetime(2026, 12, 6, 14, 0)), date(2026, 12, 4))
+# 周一 09:00 -> 应到快照 = 上周五（旧版这里会误报 30h 过期）
+check("周一早盘应到快照 = 上周五",
+      _exp(datetime(2026, 12, 7, 9, 0)), date(2026, 12, 4))
+# 周二 14:00 -> 应到快照 = 周一
+check("周二盘中应到快照 = 周一",
+      _exp(datetime(2026, 12, 8, 14, 0)), date(2026, 12, 7))
+# 周二 21:30 -> 应到快照 = 今天
+check("周二 21:30 应到快照 = 今天",
+      _exp(datetime(2026, 12, 8, 21, 30)), date(2026, 12, 8))
+check("周一早盘拿周五快照：落后 0 个工作日",
+      _wbd(date(2026, 12, 4), date(2026, 12, 4)), 0)
+check("周二 21:30 仍拿周一快照：落后 1 个工作日",
+      _wbd(date(2026, 12, 7), date(2026, 12, 8)), 1)
+check("跨周末只数工作日（周五->周一 = 1）",
+      _wbd(date(2026, 12, 4), date(2026, 12, 7)), 1)
+
+print()
+print("=" * 64)
+print("[11] decide()：缺失数据不许崩，也不许喊共振")
+print("=" * 64)
+
+BASE = dict(
+    rzyezb=2.40, rzyezb_pct=60.0, rz_5d=100.0, rz_buy=9.0, rz_buy_pct=50.0,
+    zt=40, dt=8, amt_ratio=1.00, amt_pct=50.0,
+    erp=6.0, erp_pct=80.0, erp_pct_3y=65.0, pe_pct=50.0, erp_gap_bp=90.0, y10=1.55,
+    erp_s={"erp": 2.6, "erp_pct": 90.0, "erp_pct_3y": 80.0, "pe": 24.0, "pe_pct": 33.0},
+    ma20=62.0, ma60=58.0, style20=0.0, micro20=0.0, idx20_chg=1.0,
+)
+
+
+def mk(**kw):
+    d = dict(BASE)
+    d.update(kw)
+    return d
+
+
+r = decide(mk())
+check("零缺失全绿 -> all_green", "all_green" in r["triggers"], True)
+check("零缺失全绿 -> 三层皆绿", set(r["level"].values()), {"green"})
+check("零缺失 -> n_unknown = 0", r["n_unknown"], 0)
+check("零缺失 -> n_items = 11", r["n_items"], 11)
+
+r = decide({})
+check("全空输入不抛异常", isinstance(r, dict), True)
+check("全空 -> 三层 unknown", set(r["level"].values()), {"unknown"})
+check("全空 -> 文案里没有 None", "None" in (r["title"] + r["detail"]), False)
+check("全空 -> 触发 all_unknown", "all_unknown" in r["triggers"], True)
+
+# 旧版 P0：mg_v 为 None + 跌停 70 家 -> line 518 TypeError
+r = decide(mk(rzyezb=None, rzyezb_pct=None, rz_5d=None, rz_buy=None, rz_buy_pct=None, dt=70))
+check("两融缺失 + 跌停 70：不崩且判踩踏", "dt_panic" in r["triggers"], True)
+check("两融缺失 + 跌停 70：文案无 None", "None" in r["detail"], False)
+check("两融缺失 + 跌停 70：不出现「两融占流通市值 —」", "两融占流通市值 —" in r["detail"], False)
+
+# 旧版 P0：mg_v 缺失 + 其余健康 -> 会掉进 all-green 分支并 TypeError
+r = decide(mk(rzyezb=None, rzyezb_pct=None, rz_5d=None, rz_buy=None, rz_buy_pct=None))
+check("两融缺失 + 其余健康：不得喊三层共振", "all_green" in r["triggers"], False)
+check("两融缺失 + 其余健康：判数据不足", "data_gap" in r["triggers"], True)
+check("两融缺失 + 其余健康：点名缺失层", "杠杆与情绪" in r["title"], True)
+check("两融缺失 + 其余健康：n_unknown = 3", r["n_unknown"], 3)
+
+print()
+print("=" * 64)
+print("[12] decide()：两融净买入方向")
+print("=" * 64)
+r = decide(mk(rz_5d=950.0))
+check("净流入 950 亿 -> 杠杆过热", "rz5_in" in r["triggers"], True)
+check_true("过热文案说「过热」", "过热" in r["title"])
+
+r = decide(mk(rz_5d=-950.0))
+check("净流出 950 亿 -> 去杠杆（不是过热）", "deleverage" in r["triggers"], True)
+check("净流出文案不说「过热」", "过热" in r["title"], False)
+check_true("净流出文案说「去杠杆」", "去杠杆" in r["title"])
+
+print()
+print("=" * 64)
+print("[13] decide()：放量涨停按位置分流")
+print("=" * 64)
+r = decide(mk(zt=120, amt_ratio=1.60, ma60=42.0, idx20_chg=-1.0))
+check("低位放量涨停 -> 判为启动", "zt_amt_hot_low" in r["triggers"], True)
+check_true("低位文案说「启动」", "启动" in r["title"])
+check("低位文案不喊「兑现」", "兑现" in r["title"], False)
+check("低位 -> 绿色", r["color"], "#10b981")
+
+r = decide(mk(zt=120, amt_ratio=1.60, ma60=82.0, idx20_chg=10.0))
+check("高位放量涨停 -> 判为高潮", "zt_amt_hot_high" in r["triggers"], True)
+check_true("高位文案说「高潮」", "高潮" in r["title"])
+check_true("高位文案说「兑现」", "兑现" in r["title"])
+
+r = decide(mk(zt=120, amt_ratio=1.60, ma60=62.0, idx20_chg=4.0))
+check("中间位置 -> 中性放量", "zt_amt_hot_mid" in r["triggers"], True)
+
+print()
+print("=" * 64)
+print("[14] decide()：地量 / 单纯放量 / 低利率伪便宜")
+print("=" * 64)
+r = decide(mk(amt_ratio=0.62))
+check("成交额 0.62x -> 地量", "amt_dry" in r["triggers"], True)
+check_true("地量文案说「地量」", "地量" in r["title"])
+check("地量不许把杠杆层判红（情绪冰点≠杠杆风险）", r["level"]["leverage"], "green")
+
+r = decide(mk(zt=40, amt_ratio=1.60))
+check("放量但涨停不足 -> 单列放量分支", "amt_hot" in r["triggers"], True)
+check("放量计入情绪层判级", r["level"]["leverage"], "red")
+check("放量不许走「趋势转弱」文案", "trend_red" in r["triggers"], False)
+
+r = decide(mk(erp_pct=86.0, pe_pct=51.0))
+check("ERP 86 但 PE 51 -> 标记伪便宜", "erp_pe_divergence" in r["triggers"], True)
+check_true("伪便宜提示提到低利率", any("低利率" in c for c in r["cautions"]))
+
+r = decide(mk(erp_pct=86.0, pe_pct=80.0))
+check("ERP 86 且 PE 80 -> 不算背离", "erp_pe_divergence" in r["triggers"], False)
+
+print()
+print("=" * 64)
+print("[15] decide()：估值层参与评级（中证1000 不再只展示）")
+print("=" * 64)
+r = decide(mk(erp_s={"erp": 1.0, "erp_pct": 8.0, "erp_pct_3y": 5.0, "pe": 40.0, "pe_pct": 90.0}))
+check("小盘 ERP 8 分位 -> 估值层转红", r["level"]["valuation"], "red")
+r = decide(mk(erp_s={"erp": 1.0, "erp_pct": 95.0, "erp_pct_3y": 90.0, "pe": 20.0, "pe_pct": 30.0}))
+check("小盘便宜 -> 估值层仍绿", r["level"]["valuation"], "green")
+
+print()
+print("=" * 64)
+print("[16] decide()：任意 None 组合都不许抛异常")
+print("=" * 64)
+keys = [k for k in BASE]
+errs = []
+for n in range(0, 3):
+    for combo in itertools.combinations(keys, n):
+        m = mk()
+        for k in combo:
+            m[k] = None
+        try:
+            decide(m)
+        except Exception as e:  # noqa: BLE001
+            errs.append((combo, repr(e)))
+check("单/双指标置 None 的 67 种组合全部不抛异常", errs[:3], [])
+
+print()
+print("=" * 64)
+print("[17] 分级方向自洽（文档级断言）")
 print("=" * 64)
 check("LAYER_META 三层齐全", set(ns["LAYER_META"].keys()), {"leverage", "valuation", "trend"})
 check("每层四态齐全",
-      all(set(m["labels"].keys()) == {"green", "yellow", "red", "unknown"} for m in ns["LAYER_META"].values()),
-      True)
+      all(set(m["labels"].keys()) == {"green", "yellow", "red", "unknown"}
+          for m in ns["LAYER_META"].values()), True)
 check("LEVEL_RANK 绿>黄>红", ns["LEVEL_RANK"]["green"] > ns["LEVEL_RANK"]["yellow"]
       > ns["LEVEL_RANK"]["red"], True)
 

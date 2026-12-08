@@ -10,10 +10,27 @@ cn_market_dashboard.py — A 股宏观状态与杠杆情绪看板
 3. 趋势层用 MA20/MA60 而不是 MA50/MA200：A 股周期短、换手高，50/200 太钝。
 4. 删掉的：CCC 尾部利差（无数据）、VIX 期限结构（iVIX 已停发）、CTA 仓位（无公开模型）、
    AAII（用两融替代）、Polymarket（用政策日历替代）。
+
+2026-12 复盘后的修订（对应一轮外部评审）
+----------------------------------------
+· 判级与文案彻底分离：所有分支收敛到纯函数 decide()，每个数字都过 fmt()，
+  并在 triggers 里记录"到底是谁触发的"。此前 mg_v 缺失 + 跌停潮会直接
+  TypeError 崩页（已实测复现：line 518 `mg_v['rzyezb']`）。
+· 两融净买入按方向分开判：净流入=追高（越高越差），净流出=去杠杆（越低越差）。
+  此前用 abs()，把「5 日净流出 950 亿的强平踩踏」判成了「杠杆过热」。
+· 成交额改用中证全指（000985，全 A 5100+ 只）而不是沪深300：
+  国家队扫货 ETF 会把沪深300 成交额顶到 2x，那是护盘不是过热；而微盘题材过热
+  在沪深300 上根本看不见。同时补地量监控（A 股缩量阴跌同样重要）。
+· 补「融资买入额 ÷ 全 A 成交额」：存量占比（rzyezb）2016 年后被流通市值扩容
+  摊平在 2.0–2.6% 窄区间，几乎摸不到 3.20% 红线；流量占比才是短线情绪的温度计。
+· 估值层加 PE 分位约束与近 3 年分位：低利率会让 ERP 长期停在高分位，
+  出现「PE 只在中位数、ERP 却在 85 分位」的伪便宜。单看 ERP 分位会被低利率麻痹。
+· 放量涨停加位置过滤：大级别反转第一天必然百股涨停 + 巨量，
+  不再一律喊「兑现」，低位判启动、高位才判高潮。
+· 过期判定按工作日与发布时点，周末/周一早盘不再每周误报一次黄色警告。
 """
 from __future__ import annotations
 
-import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -27,40 +44,49 @@ import cn_data as D
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / "cache"
 CN_TZ = ZoneInfo("Asia/Shanghai")
-CONFIG_FILE = BASE / "cn_config.json"
 
 st.set_page_config(page_title="A 股状态与杠杆情绪看板", page_icon="🇨🇳",
                    layout="wide", initial_sidebar_state="collapsed")
 
 # =========================================================
 # 1. 阈值真源
-#    标定依据：本地实测分位（2016-01 起，两融用 2015 起）
-#      ERP      p10 +3.08 / p25 +4.03 / p50 +5.08 / p75 +5.71 / p90 +6.28
-#      两融占比  p50 2.29 / p75 2.41 / p90 2.70 / p99 4.01（max 4.70，2015 牛市）
-#      两融净买5d p5 -434 / p50 +16 / p95 +560（亿元）
-#      成交额比  p10 0.76 / p50 0.97 / p90 1.31 / p99 1.78
-#      大小盘20d p10 -5.79% / p50 -0.35% / p90 +5.84%
+#    标定依据：本地实测分位（2026-12-08 重跑，2016-01 起，两融用 2015 起）
+#      ERP(沪深300)  p10 +3.08 / p25 +4.03 / p50 +5.08 / p75 +5.71 / p90 +6.28
+#      PE(沪深300)   p10 11.37 / p50 13.08 / p75 14.34 / p90 15.28
+#      两融占比      p50 2.29 / p75 2.41 / p90 2.70 / p99 4.01（max 4.70，2015 牛市）
+#      两融净买5d    p5 -434 / p50 +16 / p95 +560（亿元）
+#      融资买入占比  p10 7.31 / p50 9.18 / p85 10.68 / p95 11.49 / p99 12.30（%）
+#      全A成交额比   p10 0.802 / p50 0.981 / p90 1.231 / p95 1.322 / p97 1.400（中证全指）
+#      沪深300成交额比 p10 0.76 / p50 0.97 / p90 1.31 / p99 1.78（旧口径，已弃用）
+#      大小盘20d     p10 -5.80 / p50 -0.35 / p90 +5.84
+#      微盘20d       p5 -9.19 / p50 +0.20 / p95 +9.17 / p99 +12.93
 # =========================================================
 TH = {
     # ---- L1 杠杆与情绪 ----
-    "rzyezb":      {"warn": 2.70,  "crit": 3.20},   # 融资余额/流通市值 %（p90 / 近 p99）
-    "rzjme5":      {"warn": 560.0, "crit": 900.0},  # 融资净买入 5 日累计 亿元
-    "zt":          {"hot": 100,    "warm": 60},     # 涨停家数（情绪极值）
-    "dt":          {"warn": 30,    "crit": 60},     # 跌停家数（恐慌）
+    "rzyezb":      {"warn": 2.70,   "crit": 3.20},    # 融资余额/流通市值 %（p90 / 近 p99）
+    "rzjme5":      {"warn": 560.0,  "crit": 900.0},   # 5 日累计融资净买入 亿元（加杠杆方向）
+    "rzjme5_out":  {"warn": -500.0, "crit": -900.0},  # 5 日累计净流出（去杠杆/强平方向，越低越差）
+    "rz_buy":      {"warn": 10.7,   "crit": 11.5},    # 融资买入额/全A成交额 %（p85 / p95）
+    "zt":          {"hot": 100,     "warm": 60},      # 涨停家数（情绪极值）
+    "dt":          {"warn": 30,     "crit": 60},      # 跌停家数（恐慌）
     # ---- L2 估值与赔率 ----
-    "erp_pct":     {"warn": 35.0,  "crit": 20.0},   # 分位，越低越贵
-    "erp_buffer":  {"warn": 150.0, "crit": 80.0},   # ERP 归零前 10Y 可上行 bp
+    "erp_pct":     {"warn": 35.0,   "crit": 20.0},    # ERP 全历史分位，越低越贵
+    "erp_pct_3y":  {"warn": 40.0,   "crit": 20.0},    # ERP 近 3 年分位（对冲利率中枢下移）
+    "pe_pct":      {"warn": 70.0,   "crit": 85.0},    # PE 分位，越高越贵（防低利率麻痹）
     # ---- L3 趋势与宽度 ----
-    "ma20":        {"warn": 55.0,  "crit": 40.0},   # 站上 MA20 占比 %
-    "ma60":        {"warn": 50.0,  "crit": 35.0},
-    "style20":     {"warn": -6.0,  "crit": -10.0},  # 小盘相对大盘 20 日变化 %
-    "amt_ratio":   {"warn": 1.50,  "crit": 1.85},   # 成交额 / 20 日均值
+    "ma20":        {"warn": 55.0,   "crit": 40.0},    # 站上 MA20 占比 %
+    "ma60":        {"warn": 50.0,   "crit": 35.0},
+    "style20":     {"warn": -6.0,   "crit": -10.0},   # 中证1000 相对沪深300 20 日变化 %
+    # 微盘相对：两端都危险 —— 暴跌=流动性踩踏（2024-01），暴涨=拥挤（2015-05）
+    "micro20":     {"lo_warn": -8.0, "lo_crit": -13.0, "hi_warn": 9.0, "hi_crit": 12.5},
+    "amt_ratio":   {"warn": 1.25,   "crit": 1.45},    # 全A成交额 / 20 日均值（p92 / p98）
+    "amt_dry":     {"warn": 0.80,   "crit": 0.70},    # 地量（p10 / p1），越低越差
 }
 
 LAYER_META = {
     "leverage": {
         "cn": "杠杆与情绪", "q": "杠杆加没加到危险位置", "accent": "#f59e0b",
-        "labels": {"green": "杠杆温和", "yellow": "杠杆偏热", "red": "杠杆过热 / 踩踏",
+        "labels": {"green": "杠杆温和", "yellow": "杠杆偏热", "red": "杠杆失衡（过热 / 踩踏）",
                    "unknown": "数据不足"},
     },
     "valuation": {
@@ -81,27 +107,47 @@ LEVEL_HEX = {"green": "#10b981", "yellow": "#f59e0b", "red": "#ef4444", "unknown
 # 指标悬停释义（阈值全部从 TH 取，不另写数字）
 TIP = {
     "两融余额占比": ("融资余额 ÷ 流通市值",
-                 f"场内杠杆的绝对水位。&lt;{TH['rzyezb']['warn']:.1f}% 温和；"
-                 f"≥{TH['rzyezb']['crit']:.1f}% 接近历史极值（2015 峰值 4.70%），踩踏风险高"),
+                 f"场内杠杆的<b>存量</b>水位。&lt;{TH['rzyezb']['warn']:.1f}% 温和；"
+                 f"≥{TH['rzyezb']['crit']:.1f}% 接近历史极值（2015 峰值 4.70%）。"
+                 "注意：2016 年后流通市值扩容把它摊平在 2.0–2.6% 窄区间，单看它会很钝"),
     "两融净买入": ("5 日累计融资净买入（亿元）",
-               f">+{TH['rzjme5']['warn']:.0f} 亿属加速流入；连续大额流入后常伴短期见顶"),
+               f"净流入 &gt;+{TH['rzjme5']['warn']:.0f} 亿＝加杠杆追高；"
+               f"净流出 &lt;{TH['rzjme5_out']['crit']:.0f} 亿＝强平去杠杆。"
+               "<b>两个方向分开判</b>，取绝对值会把踩踏误读成过热"),
+    "融资买入占比": ("融资买入额 ÷ 全 A 成交额",
+                f"短线的<b>流量</b>温度计，比存量占比灵敏得多。"
+                f"&lt;7% 情绪冰点；≥{TH['rz_buy']['warn']:.1f}% 短线过热（p85）；"
+                f"≥{TH['rz_buy']['crit']:.1f}% 属极值（p95）"),
     "涨停 / 跌停": ("当日涨停与跌停家数",
-                f"涨停 ≥{TH['zt']['hot']} 家＝情绪亢奋（也常是短期顶）；"
+                f"涨停 ≥{TH['zt']['hot']} 家＝情绪亢奋（也可能是底部启动第一天，看位置）；"
                 f"跌停 ≥{TH['dt']['crit']} 家＝流动性恐慌，别接飞刀"),
     "沪深300 ERP": ("盈利收益率 − 10Y 国债",
-                 f"分位 &lt;{TH['erp_pct']['crit']:.0f}% 视为赔率偏薄、禁止加杠杆；"
-                 ">50 分位才谈得上便宜。注意 A 股 ERP 常年高于美股"),
+                 f"全历史分位 &lt;{TH['erp_pct']['crit']:.0f}% 视为赔率偏薄；"
+                 f"近 3 年分位 &lt;{TH['erp_pct_3y']['crit']:.0f}% 说明连自己近三年都算贵。"
+                 "A 股 ERP 常年高于美股，绝对阈值没有可比性"),
+    "沪深300 PE 分位": ("滚动 PE 在自身历史的分位",
+                   f"防「低利率麻痹」：10Y 塌到 2% 以下会让 ERP 长期停在高分位，"
+                   f"但 PE 分位 ≥{TH['pe_pct']['crit']:.0f}% 说明贵的部分是估值不是利率。"
+                   "两者背离 ≥25 个分位时，便宜是利率给的，不是盈利给的"),
     "中证1000 ERP": ("小盘盈利收益率 − 10Y 国债",
-                  "小盘估值弹性大。PE 分位低但 ERP 分位高，说明是利率塌下来的便宜，不是盈利变好"),
-    "10Y 利率缓冲": ("ERP 归零前 10Y 还能上行多少 bp",
-                 f"&lt;{TH['erp_buffer']['crit']:.0f}bp 说明长端一上行，股票相对债券就没吸引力了"),
+                  "小盘估值弹性大，与沪深300 可能完全背离——"
+                  "银行红利压低沪深300 PE 的同时，小盘可能已经泡沫化。所以它参与评级，不只展示"),
     "均线广度": ("站上 MA20 / MA60 的成分股占比",
              f"MA60 跌破 {TH['ma60']['crit']:.0f}% 是趋势破坏；"
              "A 股换手高、周期短，20/60 比 50/200 更灵敏"),
     "大小盘相对": ("中证1000 ÷ 沪深300 的 20 日变化",
-              "&lt;-6% 说明资金在撤离小盘、抱团大盘；极端值往往是风格切换的起点而非终点"),
-    "成交额强度": ("成交额 ÷ 20 日均值",
-              f">1.5x 属放量；>1.85x 且涨停多＝情绪高潮，注意兑现"),
+              f"&lt;{TH['style20']['warn']:.0f}% 说明资金在撤离小盘、抱团大盘；"
+              "极端值往往是风格切换的起点而非终点"),
+    "微盘相对": ("中证2000 ÷ 沪深300 的 20 日变化",
+             f"两端都危险：&lt;{TH['micro20']['lo_crit']:.0f}% 是微盘流动性踩踏"
+             "（2024-01 那波的真凶，两融占比当时并不高）；"
+             f"&gt;+{TH['micro20']['hi_crit']:.1f}% 是拥挤（2015-05）。"
+             "跌停潮是右侧确认，这个是左侧拥挤度"),
+    "成交额强度": ("中证全指成交额 ÷ 20 日均值",
+              f"用全 A 而非沪深300：国家队护盘扫货 ETF 会把沪深300 顶到 2x（那是见底信号，不是过热），"
+              f"而微盘题材过热在沪深300 上完全看不见。"
+              f"&gt;{TH['amt_ratio']['crit']:.2f}x 且涨停多＝情绪高潮；"
+              f"&lt;{TH['amt_dry']['crit']:.2f}x 是地量，3–5 日内多半选择方向"),
 }
 
 
@@ -190,8 +236,8 @@ st.markdown("""
 .li-name:hover .tip-b { display:block; animation:tin .13s ease-out; }
 @keyframes tin { from{opacity:0;transform:translateY(4px)} to{opacity:1;transform:none} }
 
-.kpi-grid { display:grid; grid-template-columns:repeat(6,1fr); gap:9px; margin:12px 0; }
-@media (max-width:1180px) { .kpi-grid { grid-template-columns:repeat(3,1fr); } }
+.kpi-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:9px; margin:12px 0; }
+@media (max-width:1180px) { .kpi-grid { grid-template-columns:repeat(2,1fr); } }
 .kpi { background:linear-gradient(180deg,#10182b 0%,#0b1120 100%);
     border:1px solid rgba(148,163,184,.14); border-radius:9px; padding:9px 11px; }
 .kpi-lbl { font-size:.66rem; color:#94a3b8; letter-spacing:.04em; }
@@ -227,6 +273,13 @@ details.more > summary::-webkit-details-marker { display:none; }
     padding:6px 11px; margin:-4px 0 9px 0;
 }
 .stale-bar b { color:#fde68a; }
+.lag-note {
+    font-size:.72rem; color:#94a3b8; line-height:1.5;
+    background:rgba(148,163,184,.07); border:1px solid rgba(148,163,184,.20);
+    border-left:3px solid #64748b; border-radius:8px;
+    padding:5px 10px; margin:-4px 0 9px 0;
+}
+.lag-note b { color:#cbd5e1; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -235,11 +288,24 @@ details.more > summary::-webkit-details-marker { display:none; }
 # 3. 数据加载
 # =========================================================
 def _read_csv(name: str) -> pd.DataFrame | None:
+    """读缓存 CSV，并强制「去重 + 按日期升序」。
+
+    为什么必须在入口做：东方财富一类国内数据源常按日期倒序返回，
+    一旦底层没排好序，rolling(5) 和 .iloc[-1] 会全部算反；
+    索引里若有重复日期，pd.concat(..., axis=1) 会直接抛 InvalidIndexError。
+    这两个坑都不报错、只算错，所以统一在读取处堵住。
+    """
     p = CACHE / f"{name}.csv"
     if not p.exists():
         return None
     try:
         df = pd.read_csv(p, parse_dates=["date"])
+        if df.empty:
+            return None
+        df = (df.dropna(subset=["date"])
+                .drop_duplicates("date", keep="last")
+                .sort_values("date")
+                .reset_index(drop=True))
         return df if not df.empty else None
     except Exception:
         return None
@@ -262,18 +328,20 @@ def load_data(force_refresh: bool = False) -> dict:
     if snap is None:
         with st.spinner("首次运行：正在抓取数据（约 3–5 分钟，之后会走快照秒开）…"):
             snap = D.build_snapshot()
-    idx = {k: _read_csv(f"idx_{k}") for k in ("hs300", "zz500", "zz1000")}
+    idx = {k: _read_csv(f"idx_{k}") for k in ("hs300", "zz1000", "all_a", "zz2000")}
     return {
         "snap": snap,
         "idx": idx,
         "y10": _read_csv("cn10y"),
         "margin": _read_csv("margin"),
-        "lst": _read_csv("all_list"),
     }
 
 
+# =========================================================
+# 4. 判级与格式化（全部是纯函数，selftest_cn.py 直接断言）
+# =========================================================
 def grade_high_bad(v, key: str) -> str:
-    """越高越差（杠杆占比、跌停数、成交额过热）。"""
+    """越高越差（杠杆占比、融资买入占比、成交额过热、跌停数、PE 分位）。"""
     if v is None:
         return "unknown"
     w, c = TH[key]["warn"], TH[key]["crit"]
@@ -285,7 +353,7 @@ def grade_high_bad(v, key: str) -> str:
 
 
 def grade_low_bad(v, key: str) -> str:
-    """越低越差（ERP 分位、广度、缓冲）。"""
+    """越低越差（ERP 分位、广度、地量、去杠杆）。"""
     if v is None:
         return "unknown"
     w, c = TH[key]["warn"], TH[key]["crit"]
@@ -296,7 +364,37 @@ def grade_low_bad(v, key: str) -> str:
     return "green"
 
 
+def grade_band(v, key: str) -> str:
+    """两端都差（微盘相对强度：暴跌=流动性踩踏，暴涨=拥挤）。"""
+    if v is None:
+        return "unknown"
+    t = TH[key]
+    if v <= t["lo_crit"] or v >= t["hi_crit"]:
+        return "red"
+    if v <= t["lo_warn"] or v >= t["hi_warn"]:
+        return "yellow"
+    return "green"
+
+
+def grade_rz5d(v) -> str:
+    """两融 5 日净买入按方向分开判。
+
+    旧实现用 abs()，于是「连续暴跌导致的 5 日净流出 950 亿」会被判成红灯，
+    然后行动条给出「杠杆过热 → 不新增融资、涨不追」的反向文案。
+    净流入是追高（越高越差），净流出是强平去杠杆（越低越差），两者必须分开。
+    """
+    if v is None:
+        return "unknown"
+    return grade_high_bad(v, "rzjme5") if v >= 0 else grade_low_bad(v, "rzjme5_out")
+
+
 def worst_of(*lv: str) -> str:
+    """取最差档；unknown 不参与比较（否则一个缺失就会掩盖真实风险）。
+
+    注意：这意味着「同层其它项全绿 + 有一项 unknown」时该层仍显示绿色。
+    这是刻意的——unknown 表达的是「看不见」，不是「有问题」。
+    但行动条里的「三层共振偏多」分支额外要求零缺失，绝不把看不见当成没问题。
+    """
     ok = [x for x in lv if x in LEVEL_RANK]
     return min(ok, key=lambda x: LEVEL_RANK[x]) if ok else "unknown"
 
@@ -309,19 +407,312 @@ def pct_rank(s: pd.Series, v: float) -> float | None:
 
 
 def fmt(v, unit: str = "", nd: int = 2, sign: bool = False) -> str:
+    """所有进文案的数字都必须过这里：None → 「—」，绝不会 TypeError。"""
     if v is None:
         return "—"
     return f"{v:+.{nd}f}{unit}" if sign else f"{v:.{nd}f}{unit}"
 
 
+def _pct_s(v, nd: int = 0) -> str:
+    """分位文案：「85 分位」/「—」。"""
+    return "—" if v is None else f"{v:.{nd}f} 分位"
+
+
+def decide(M: dict) -> dict:
+    """把指标翻译成「三层级别 + 一条可执行动作」。纯函数，不读任何全局状态。
+
+    设计要点（2026-12 复盘）：
+    1) 每个数字都走 fmt()，缺失一律输出「—」，绝不在 f-string 里直接格式化 None；
+       此前 mg_v 为 None 时 `{mg_v['rzyezb']:.2f}` 会直接 TypeError 崩整页。
+    2) 每个分支都记录 triggers，文案只描述真正触发的那一项——
+       否则会出现「由 style20 触发红灯、文案却说 MA60 广度跌破」的自相矛盾。
+    3) 放量涨停按位置分流：低位=启动（顺势试错），高位=高潮（兑现），不再一刀切喊兑现。
+    4) 返回 n_unknown，供 UI 显示「判定项 N/M」以及拦截「三层共振偏多」。
+    """
+    G = {
+        # 成交额强度放在「杠杆与情绪」而不是「趋势与宽度」：它衡量的是情绪温度，
+        # 而且和涨停家数是一对（放量 + 百股涨停才是高潮）。旧版把它画在趋势层却
+        # 从不参与判级——和「中证1000 ERP 只展示不评级」是同一类毛病。
+        # 只按「过热」方向判级：地量是情绪冰点、不是杠杆风险，由专门的分支处理。
+        "leverage": [
+            grade_high_bad(M.get("rzyezb"), "rzyezb"),
+            grade_rz5d(M.get("rz_5d")),
+            grade_high_bad(M.get("rz_buy"), "rz_buy"),
+            grade_high_bad(M.get("amt_ratio"), "amt_ratio"),
+            grade_high_bad(M.get("dt"), "dt"),
+        ],
+        # 估值层按「卡片上的 3 行」聚合，而不是按原始输入个数：
+        # 否则 n_items 会比 UI 上看到的判定项多，出现「8/11」与「3/13」两套数字。
+        "valuation": [
+            worst_of(grade_low_bad(M.get("erp_pct"), "erp_pct"),
+                     grade_low_bad(M.get("erp_pct_3y"), "erp_pct_3y")),
+            grade_high_bad(M.get("pe_pct"), "pe_pct"),
+            worst_of(grade_low_bad((M.get("erp_s") or {}).get("erp_pct"), "erp_pct"),
+                     grade_low_bad((M.get("erp_s") or {}).get("erp_pct_3y"), "erp_pct_3y")),
+        ],
+        "trend": [
+            worst_of(grade_low_bad(M.get("ma20"), "ma20"),
+                     grade_low_bad(M.get("ma60"), "ma60")),
+            grade_low_bad(M.get("style20"), "style20"),
+            grade_band(M.get("micro20"), "micro20"),
+        ],
+    }
+    level = {k: worst_of(*v) for k, v in G.items()}
+    n_unknown = sum(1 for v in G.values() for x in v if x == "unknown")
+    n_items = sum(len(v) for v in G.values())
+    # 有缺失的层要按「哪一层缺」点名，而不是只看 level 是否等于 unknown——
+    # 某层只要还有一项可见且偏红，level 就不是 unknown，缺失会被藏起来。
+    miss_layers = [LAYER_META[k]["cn"] for k, v in G.items() if any(x == "unknown" for x in v)]
+
+    dt, zt, amt = M.get("dt"), M.get("zt"), M.get("amt_ratio")
+    rz5, rzyezb, rzbuy = M.get("rz_5d"), M.get("rzyezb"), M.get("rz_buy")
+    ma20, ma60, chg20 = M.get("ma20"), M.get("ma60"), M.get("idx20_chg")
+    erp_pct, pe_pct, erp_pct_3y = M.get("erp_pct"), M.get("pe_pct"), M.get("erp_pct_3y")
+
+    trig: list[str] = []
+    chips: list[tuple[str, str]] = []
+    cautions: list[str] = []
+
+    _dt_panic = dt is not None and dt >= TH["dt"]["crit"]
+    _delev = rz5 is not None and rz5 <= TH["rzjme5_out"]["crit"]
+    _lev_hot = [
+        n for n, cond in (
+            ("rzyezb", rzyezb is not None and rzyezb >= TH["rzyezb"]["crit"]),
+            ("rz5_in", rz5 is not None and rz5 >= TH["rzjme5"]["crit"]),
+            ("rz_buy", rzbuy is not None and rzbuy >= TH["rz_buy"]["crit"]),
+        ) if cond
+    ]
+    _zt_high = zt is not None and zt >= TH["zt"]["hot"]
+    _amt_hot = amt is not None and amt >= TH["amt_ratio"]["crit"]
+    _amt_dry = amt is not None and amt <= TH["amt_dry"]["crit"]
+
+    # 位置过滤：低位放量涨停是启动，高位才是高潮
+    if ma60 is None and chg20 is None:
+        _pos = "mid"
+    elif (ma60 is not None and ma60 >= 75) or (chg20 is not None and chg20 >= 8):
+        _pos = "high"
+    elif (ma60 is not None and ma60 < 50) or (chg20 is not None and chg20 < 2):
+        _pos = "low"
+    else:
+        _pos = "mid"
+
+    color, title, detail = "#3b82f6", "", ""
+
+    if _dt_panic:
+        # ---- 1. 踩踏（右侧确认）----
+        color = "#ef4444"
+        trig.append("dt_panic")
+        parts = [f"跌停 {dt} 家（红线 {TH['dt']['crit']} 家）"]
+        if rzyezb is not None:
+            parts.append(f"两融占流通市值 {fmt(rzyezb, '%')}（{_pct_s(M.get('rzyezb_pct'))}）")
+        if rz5 is not None:
+            parts.append(f"5 日净买入 {fmt(rz5, ' 亿', 0, True)}")
+        if rzbuy is not None:
+            parts.append(f"融资买入占比 {fmt(rzbuy, '%')}")
+        title = "杠杆踩踏 → 停低吸、降融资仓、等跌停潮退去再谈抄底"
+        detail = ("；".join(parts) + "。A 股这种组合下第二天常有惯性低开，接飞刀胜率极低。"
+                  "先看跌停家数是否连续两天回落，再谈抄底。")
+        chips = [("停低吸", "red"), ("降融资仓", "red"), ("不接飞刀", "red")]
+
+    elif _delev:
+        # ---- 2. 被动去杠杆（跌停潮还没来，但融资盘已在强平）----
+        color = "#ef4444"
+        trig.append("deleverage")
+        title = "融资盘被动去杠杆 → 不接飞刀，等 5 日净流出收敛"
+        detail = (f"5 日累计融资净买入 {fmt(rz5, ' 亿', 0, True)}，已越过 "
+                  f"{TH['rzjme5_out']['crit']:.0f} 亿的强平区"
+                  + (f"；跌停 {dt} 家。" if dt is not None else "。")
+                  + "净流出本身不是买点：2015 与 2024-01 都是「流出→反抽→再流出」走了三轮才见底。"
+                  f"等 5 日净流出收窄到 {TH['rzjme5_out']['warn']:.0f} 亿以内再说。")
+        chips = [("不接飞刀", "red"), ("停新增融资", "red"), ("等流出收敛", "amber")]
+
+    elif _lev_hot:
+        # ---- 3. 杠杆过热（左侧风险）----
+        color = "#ef4444"
+        trig.extend(_lev_hot)
+        parts = []
+        if rzyezb is not None:
+            parts.append(f"两融占流通市值 {fmt(rzyezb, '%')}（{_pct_s(M.get('rzyezb_pct'))}，2015 峰值 4.70%）")
+        if rzbuy is not None:
+            parts.append(f"融资买入占全A成交额 {fmt(rzbuy, '%')}（{_pct_s(M.get('rz_buy_pct'))}）")
+        if rz5 is not None:
+            parts.append(f"5 日净买入 {fmt(rz5, ' 亿', 0, True)}")
+        title = "杠杆过热 → 不新增融资、逐步降杠杆，涨不追"
+        detail = ("；".join(parts) + "。杠杆推到历史高位后，任何一次回撤都会被强制平仓放大。")
+        chips = [("禁新增融资", "red"), ("逐步降杠杆", "amber"), ("涨不追", "amber")]
+
+    elif _zt_high and _amt_hot:
+        # ---- 4. 放量涨停：按位置分流（关键修订）----
+        trig.append(f"zt_amt_hot_{_pos}")
+        _where = []
+        if ma60 is not None:
+            _where.append(f"MA60 广度 {fmt(ma60, '%', 1)}")
+        if chg20 is not None:
+            _where.append(f"近 20 日涨幅 {fmt(chg20, '%', 1, True)}")
+        _where_s = "、".join(_where) if _where else "位置数据缺失"
+        if _pos == "low":
+            color = "#10b981"
+            title = "放量突破 / 情绪启动 → 顺势试错，不逆势做空"
+            detail = (f"涨停 {zt} 家、全A成交额 {fmt(amt, 'x')} 20 日均值，同时 {_where_s} 仍在低位。"
+                      "A 股大级别反转的第一天（2024-09-24、重要会议超预期后的首根阳线）"
+                      "必然同时出现百股涨停 + 巨量——这是启动形态，不是派发。"
+                      "可小仓试错，止损设在这根阳线下方；真正的风险是把它当成顶卖飞主升浪。")
+            chips = [("小仓试错", "green"), ("不逆势做空", "green"), ("止损放阳线下方", "amber")]
+        elif _pos == "high":
+            color = "#f59e0b"
+            title = "高位情绪高潮 → 兑现部分浮盈、别再追高"
+            detail = (f"涨停 {zt} 家、全A成交额 {fmt(amt, 'x')} 20 日均值，且 {_where_s} 已在偏高位置。"
+                      "同样的「百股涨停 + 巨量」，发生在高位才是派发特征，之后常见缩量回踩。")
+            chips = [("部分兑现", "amber"), ("不追高", "red"), ("留底仓", "green")]
+        else:
+            color = "#f59e0b"
+            title = "放量情绪升温 → 不追高，等回踩确认"
+            detail = (f"涨停 {zt} 家、全A成交额 {fmt(amt, 'x')} 20 日均值，{_where_s} 处在中间位置——"
+                      "既不是启动也不是高潮。这种位置追进去，容错率最低。")
+            chips = [("不追高", "amber"), ("持仓观察", "green"), ("等回踩", "amber")]
+
+    elif _amt_hot:
+        # ---- 5. 单纯放量、涨停不集中（旧版这里没有任何分支，红灯却没动作）----
+        color = "#f59e0b"
+        trig.append("amt_hot")
+        title = "放量但涨停不集中 → 情绪升温，别追高，等量能确认"
+        detail = (f"全A成交额 {fmt(amt, 'x')} 20 日均值，但涨停只有 "
+                  f"{zt if zt is not None else '—'} 家（高潮门槛 {TH['zt']['hot']} 家）。"
+                  "放量而不普涨，多半是权重股或题材单点发力，追进去容易买在扩散之前。"
+                  "看接下来两天涨停家数能不能跟上——跟不上就是量能透支。")
+        chips = [("不追高", "amber"), ("持仓观察", "green"), ("等量能确认", "amber")]
+
+    elif level["valuation"] == "red":
+        # ---- 6. 赔率偏薄 ----
+        color = "#f59e0b"
+        trig.append("valuation_red")
+        _why = []
+        if erp_pct is not None and erp_pct <= TH["erp_pct"]["crit"]:
+            _why.append(f"ERP 全历史 {_pct_s(erp_pct)}")
+        if erp_pct_3y is not None and erp_pct_3y <= TH["erp_pct_3y"]["crit"]:
+            _why.append(f"ERP 近 3 年 {_pct_s(erp_pct_3y)}")
+        if pe_pct is not None and pe_pct >= TH["pe_pct"]["crit"]:
+            _why.append(f"PE {_pct_s(pe_pct)}")
+        title = "赔率偏薄 → 禁加杠杆、只做 T 不加仓，把风险预算留给利率"
+        detail = ("；".join(_why) if _why else "估值分位偏薄") + \
+                 f"。沪深300 ERP {fmt(M.get('erp'), '%', 2, True)}，" \
+                 f"距近 3 年 20 分位只剩 {fmt(M.get('erp_gap_bp'), ' bp', 0, True)}。" \
+                 "估值不便宜时，赚的是盈利的钱不是估值的钱。"
+        chips = [("禁加杠杆", "red"), ("只做T不加仓", "amber"), ("留现金", "amber")]
+
+    elif level["trend"] == "red":
+        # ---- 7. 趋势转弱（按真实触发源写文案）----
+        color = "#ef4444"
+        trig.append("trend_red")
+        _why = []
+        if ma60 is not None and ma60 <= TH["ma60"]["crit"]:
+            _why.append(f"MA60 广度 {fmt(ma60, '%', 1)}（红线 {TH['ma60']['crit']:.0f}%）")
+        if ma20 is not None and ma20 <= TH["ma20"]["crit"]:
+            _why.append(f"MA20 广度 {fmt(ma20, '%', 1)}")
+        if M.get("style20") is not None and M["style20"] <= TH["style20"]["crit"]:
+            _why.append(f"小盘 20 日跑输大盘 {fmt(M['style20'], '%', 1, True)}")
+        if M.get("micro20") is not None and (
+                M["micro20"] <= TH["micro20"]["lo_crit"] or M["micro20"] >= TH["micro20"]["hi_crit"]):
+            _why.append(f"微盘 20 日 {fmt(M['micro20'], '%', 1, True)}（流动性踩踏 / 拥挤）")
+        title = "趋势转弱 → 降仓位、停逆向低吸，等广度回到 40% 以上"
+        detail = ("；".join(_why) if _why else "趋势指标越线") + \
+                 "。A 股广度破位后通常还有二次探底，别用「跌多了」当买入理由。"
+        chips = [("降仓位", "red"), ("停低吸", "red"), ("等广度修复", "amber")]
+
+    elif _amt_dry:
+        # ---- 8. 地量 ----
+        color = "#3b82f6"
+        trig.append("amt_dry")
+        title = "地量变盘 → 缩量阴跌里别加仓，等地量后的方向选择"
+        detail = (f"全A成交额只有 20 日均值的 {fmt(amt, 'x')}（地量线 {TH['amt_dry']['crit']:.2f}x）。"
+                  "A 股缩量到这种程度，往往在 3–5 个交易日内选择方向；"
+                  "方向未明前加仓等于赌，但也不必在此时割肉——地量本身是多空都衰竭。")
+        chips = [("不加仓", "amber"), ("不止损", "green"), ("等放量选方向", "amber")]
+
+    elif n_unknown >= 1 and all(v == "unknown" for v in level.values()):
+        # ---- 9. 核心数据全缺 ----
+        color = "#64748b"
+        trig.append("all_unknown")
+        title = "核心数据全部缺失 → 不做任何方向性动作"
+        detail = "三层都没有可用输入。请检查 GitHub Actions 是否失败，或手动重新抓取。"
+        chips = [("停止交易", "red"), ("检查数据源", "amber")]
+
+    elif n_unknown >= 1:
+        # ---- 10. 数据不足（有缺失就不喊共振）----
+        color = "#f59e0b"
+        trig.append("data_gap")
+        title = f"{'、'.join(miss_layers) or '部分维度'}数据不足 → 维持仓位但禁用杠杆，先补齐数据"
+        detail = (f"共 {n_unknown}/{n_items} 个判定项缺失。"
+                  "禁止把「看不见」当作「没问题」去加仓——这正是旧版会崩、也会误判的地方。")
+        chips = [("禁加杠杆", "red"), ("仓位不动", "amber"), ("待补数据", "amber")]
+
+    elif all(v == "green" for v in level.values()):
+        # ---- 11. 三层共振（要求零缺失）----
+        color = "#10b981"
+        trig.append("all_green")
+        title = "三层共振偏多 → 可持股待涨、适度提高仓位，但融资仍要克制"
+        detail = (f"杠杆温和（两融 {fmt(rzyezb, '%')}）、"
+                  f"赔率偏厚（ERP {_pct_s(erp_pct)}、PE {_pct_s(pe_pct)}）、"
+                  f"趋势健康（MA60 广度 {fmt(ma60, '%', 1)}）。这是 A 股少见的舒适区。")
+        chips = [("可加仓", "green"), ("持股待涨", "green"), ("融资克制", "amber")]
+
+    else:
+        # ---- 12. 结构分化 ----
+        color = "#3b82f6"
+        trig.append("mixed")
+        title = "结构分化 → 维持中性仓位，重结构轻指数，别用杠杆赌方向"
+        detail = "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最紧迫的那条线。"
+        chips = [("中性仓位", "amber"), ("重结构", "green"), ("轻指数", "amber")]
+
+    # ---- 黄灯不触发强制动作，但必须被看见 ----
+    if level["leverage"] == "yellow":
+        if rzyezb is not None and rzyezb >= TH["rzyezb"]["warn"]:
+            cautions.append(f"杠杆偏热（两融 {fmt(rzyezb, '%')} · {_pct_s(M.get('rzyezb_pct'))}），不新增融资")
+        elif rzbuy is not None and rzbuy >= TH["rz_buy"]["warn"]:
+            cautions.append(f"融资买入占比 {fmt(rzbuy, '%')}，短线情绪偏热")
+        elif rz5 is not None and rz5 >= TH["rzjme5"]["warn"]:
+            cautions.append(f"5 日融资净买入 {fmt(rz5, ' 亿', 0, True)}，加杠杆在加速")
+        elif rz5 is not None and rz5 <= TH["rzjme5_out"]["warn"]:
+            cautions.append(f"5 日融资净流出 {fmt(rz5, ' 亿', 0, True)}，融资盘在收缩")
+        elif dt is not None and dt >= TH["dt"]["warn"]:
+            cautions.append(f"跌停 {dt} 家，已进警戒区")
+
+    # 低利率伪便宜：ERP 高分位但 PE 只在中位数 —— 便宜是利率给的，不是盈利给的
+    _div = (erp_pct is not None and pe_pct is not None and erp_pct - pe_pct >= 25)
+    if _div:
+        trig.append("erp_pe_divergence")
+        cautions.append(
+            f"ERP {_pct_s(erp_pct)} 但 PE 只有 {_pct_s(pe_pct)}——"
+            f"便宜来自 10Y {fmt(M.get('y10'), '%')} 的低利率，不是盈利改善"
+        )
+
+    if level["trend"] == "yellow" and ma60 is not None:
+        cautions.append(f"广度分化（MA60 {fmt(ma60, '%', 1)}），别把「指数没跌」当成持仓没亏")
+    if level["valuation"] == "yellow" and erp_pct is not None:
+        cautions.append(f"赔率转薄（ERP {_pct_s(erp_pct)}），追高容错率下降")
+
+    if cautions:
+        detail += " ｜ ⚠ " + "；".join(cautions) + "。"
+
+    if n_unknown:
+        chips = list(chips) + [(f"{n_unknown} 项缺失", "red")]
+
+    return {
+        "level": level, "color": color, "title": title, "detail": detail,
+        "chips": chips, "triggers": trig, "cautions": cautions,
+        "n_unknown": n_unknown, "n_items": n_items,
+        "miss_layers": miss_layers, "position": _pos,
+    }
+
+
 # =========================================================
-# 4. 计算全部指标
+# 5. 计算全部指标
 # =========================================================
 data = load_data()
 snap = data["snap"]
-idx, y10_df, mg, lst = data["idx"], data["y10"], data["margin"], data["lst"]
+idx, y10_df, mg = data["idx"], data["y10"], data["margin"]
 
-# --- 4.1 ERP（沪深300 / 中证1000）---
+# --- 5.1 ERP（沪深300 / 中证1000）---
 erp_info = {}
 for key in ("hs300", "zz1000"):
     df = idx.get(key)
@@ -337,10 +728,15 @@ for key in ("hs300", "zz1000"):
         continue
     j["erp"] = 100 / j["pe"] - j["y10"]
     cur = j.iloc[-1]
+    s3 = j["erp"].tail(750)                     # 近 3 年（约 750 个交易日）
     erp_info[key] = {
         "pe": float(cur["pe"]), "y10": float(cur["y10"]), "erp": float(cur["erp"]),
         "erp_pct": pct_rank(j["erp"], float(cur["erp"])),
+        "erp_pct_3y": pct_rank(s3, float(cur["erp"])),
         "pe_pct": pct_rank(j["pe"], float(cur["pe"])),
+        # 近 3 年 ERP 的 40 / 20 分位（bp），给缓冲表当动态阈值用
+        "warn_bp": round(float(s3.quantile(0.40)) * 100, 0),
+        "floor_bp": round(float(s3.quantile(0.20)) * 100, 0),
         "series": j["erp"], "as_of": j.index[-1].date(),
         "n": len(j),
     }
@@ -359,106 +755,173 @@ else:
     y10_shown = y10_now
     y10_asof = y10_df["date"].iloc[-1].date() if y10_df is not None and not y10_df.empty else None
 
-erp_buffer_bp = round(erp_h["erp"] * 100, 0) if erp_h else None
+erp_gap_bp = (round((erp_h["erp"] * 100) - erp_h["floor_bp"], 0) if erp_h else None)
 
-# --- 4.2 两融 ---
+# --- 5.2 两融 ---
 mg_v = None
 if mg is not None and not mg.empty:
     mm = mg[mg["date"] >= "2015-01-01"].dropna(subset=["rzyezb"]).copy()
     if not mm.empty:
         mm["rz_5d"] = mm["rzjme"].rolling(5).sum() / 1e8
         cur = mm.iloc[-1]
+        rz5_last = float(mm["rz_5d"].iloc[-1]) if pd.notna(mm["rz_5d"].iloc[-1]) else None
         mg_v = {
             "rzyezb": float(cur["rzyezb"]),
             "rzyezb_pct": pct_rank(mm["rzyezb"], float(cur["rzyezb"])),
             "rzye_yi": float(cur["rzye"]) / 1e8,
             "rzjme_yi": float(cur["rzjme"]) / 1e8,
-            "rz_5d": float(mm["rz_5d"].iloc[-1]) if pd.notna(mm["rz_5d"].iloc[-1]) else None,
-            "rz_5d_pct": pct_rank(mm["rz_5d"].dropna(), float(mm["rz_5d"].iloc[-1]))
-            if pd.notna(mm["rz_5d"].iloc[-1]) else None,
+            "rz_5d": rz5_last,
+            "rz_5d_pct": pct_rank(mm["rz_5d"].dropna(), rz5_last) if rz5_last is not None else None,
             "series_ratio": mm.set_index("date")["rzyezb"],
             "as_of": cur["date"].date(),
             "n": len(mm),
         }
 
-# --- 4.3 涨跌停 ---
+# --- 5.3 涨跌停 ---
 lim = snap.get("limits") or {}
 zt, dt = lim.get("zt"), lim.get("dt")
 
-# --- 4.4 广度 ---
+# --- 5.4 广度 ---
 br = snap.get("breadth") or {}
 ma20, ma60 = br.get("ma20_pct"), br.get("ma60_pct")
 
-# --- 4.5 大小盘相对强度（20 日）---
-style20 = None
-style_series = None
-if idx.get("hs300") is not None and idx.get("zz1000") is not None:
-    r = pd.concat([idx["zz1000"].set_index("date")["close"].astype(float).rename("small"),
+# --- 5.5 大小盘 / 微盘相对强度（20 日）---
+def _rel20(small_key: str):
+    if idx.get("hs300") is None or idx.get(small_key) is None:
+        return None
+    r = pd.concat([idx[small_key].set_index("date")["close"].astype(float).rename("small"),
                    idx["hs300"].set_index("date")["close"].astype(float).rename("big")],
                   axis=1, sort=False).dropna()
-    if len(r) > 25:
-        rel = r["small"] / r["big"]
-        ch = (rel / rel.shift(20) - 1) * 100
-        style_series = ch.dropna()
-        style20 = float(style_series.iloc[-1])
+    if len(r) <= 25:
+        return None
+    rel = r["small"] / r["big"]
+    ch = ((rel / rel.shift(20) - 1) * 100).dropna()
+    return ch if not ch.empty else None
 
-# --- 4.6 成交额强度 ---
-amt_ratio = None
-amt_series = None
-if idx.get("hs300") is not None and not idx["hs300"].empty and "amount" in idx["hs300"].columns:
-    a = idx["hs300"].set_index("date")["amount"].astype(float)
+
+style_series = _rel20("zz1000")
+style20 = float(style_series.iloc[-1]) if style_series is not None else None
+micro_series = _rel20("zz2000")
+micro20 = float(micro_series.iloc[-1]) if micro_series is not None else None
+
+# --- 5.6 成交额强度（中证全指 = 全 A 5100+ 只）---
+alla = idx.get("all_a")
+amt_ratio = amt_series = amt_yi = amt_pct = idx20_chg = None
+if alla is not None and not alla.empty and "amount" in alla.columns:
+    a = alla.set_index("date")["amount"].astype(float)
     a = a[a > 0]
-    ma20a = a.rolling(20).mean()
-    ratio = (a / ma20a).dropna()
-    amt_series = ratio
-    if not ratio.empty:
-        amt_ratio = float(ratio.iloc[-1])
+    if not a.empty:
+        amt_yi = float(a.iloc[-1])
+        ratio = (a / a.rolling(20).mean()).dropna()
+        if not ratio.empty:
+            amt_series = ratio
+            amt_ratio = float(ratio.iloc[-1])
+            amt_pct = pct_rank(ratio, amt_ratio)
+    c = alla.set_index("date")["close"].astype(float)
+    if len(c) > 21:
+        idx20_chg = float((c.iloc[-1] / c.iloc[-21] - 1) * 100)
 
-# --- 4.7 分级 ---
-lv_leverage = worst_of(
-    grade_high_bad(mg_v["rzyezb"] if mg_v else None, "rzyezb"),
-    grade_high_bad(abs(mg_v["rz_5d"]) if mg_v and mg_v["rz_5d"] is not None else None, "rzjme5"),
-    grade_high_bad(dt, "dt"),
-)
-lv_valuation = worst_of(
-    grade_low_bad(erp_h["erp_pct"] if erp_h else None, "erp_pct"),
-    grade_low_bad(erp_buffer_bp, "erp_buffer"),
-)
-lv_trend = worst_of(
-    grade_low_bad(ma20, "ma20"),
-    grade_low_bad(ma60, "ma60"),
-    grade_low_bad(style20, "style20"),
-)
-layers = {
-    "leverage": {"level": lv_leverage},
-    "valuation": {"level": lv_valuation},
-    "trend": {"level": lv_trend},
+# --- 5.7 融资买入额 ÷ 全A成交额（流量温度计）---
+rz_buy = rz_buy_pct = rz_buy_asof = None
+if mg is not None and not mg.empty and "rzmre" in mg.columns and amt_yi is not None:
+    jb = pd.concat([mg.set_index("date")["rzmre"].astype(float) / 1e8,
+                    alla.set_index("date")["amount"].astype(float).rename("amt")],
+                   axis=1, sort=False).dropna()
+    jb = jb[(jb["amt"] > 0) & (jb.index >= "2016-01-01")]
+    if not jb.empty:
+        rs = jb["rzmre"] / jb["amt"] * 100
+        rz_buy = float(rs.iloc[-1])
+        rz_buy_asof = rs.index[-1].date()
+        rz_buy_pct = pct_rank(rs, rz_buy)
+
+# --- 5.8 汇总成 decide() 的输入 ---
+M = {
+    "rzyezb": mg_v["rzyezb"] if mg_v else None,
+    "rzyezb_pct": mg_v["rzyezb_pct"] if mg_v else None,
+    "rz_5d": mg_v["rz_5d"] if mg_v else None,
+    "rz_buy": rz_buy, "rz_buy_pct": rz_buy_pct,
+    "zt": zt, "dt": dt,
+    "amt_ratio": amt_ratio, "amt_pct": amt_pct,
+    "erp": erp_h["erp"] if erp_h else None,
+    "erp_pct": erp_h["erp_pct"] if erp_h else None,
+    "erp_pct_3y": erp_h["erp_pct_3y"] if erp_h else None,
+    "pe_pct": erp_h["pe_pct"] if erp_h else None,
+    "erp_gap_bp": erp_gap_bp,
+    "y10": y10_shown,
+    "erp_s": erp_s,
+    "ma20": ma20, "ma60": ma60,
+    "style20": style20, "micro20": micro20,
+    "idx20_chg": idx20_chg,
 }
-all_lv = [lv_leverage, lv_valuation, lv_trend]
-n_unknown = sum(1 for x in all_lv if x == "unknown")
+DEC = decide(M)
+layers = {k: {"level": v} for k, v in DEC["level"].items()}
+all_lv = list(DEC["level"].values())
+
 
 # =========================================================
-# 5. 顶栏 + 行动条
+# 6. 顶栏 + 新鲜度
 # =========================================================
 now_cn = datetime.now(CN_TZ)
-_src_ok = sum(1 for k, v in (snap.get("index_ok") or {}).items() if v)
+_idx_ok = snap.get("index_ok") or {}
+_src_ok = sum(1 for v in _idx_ok.values() if v)
+_src_n = len(_idx_ok) or 1
 _fetch_at = snap.get("fetched_at", "—")
 
-# 快照年龄：数据是"哪天的"比"什么时候抓的"更重要，这里只用来提示新鲜度
+
+def _prev_weekday(d: date) -> date:
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def expected_snapshot_date(now: datetime) -> date:
+    """「此刻应该已经有哪天的快照」。
+
+    Actions 在工作日 19:20 / 21:10 各跑一次，所以 20:00 之后应当已有当日快照；
+    更早的时段（含周一早盘、整个周末）应当有的是上一工作日的快照。
+    旧版用「快照年龄 > 30 小时」，于是每周日、每周一早盘必然挂一条黄色过期警告，
+    而它其实一点问题都没有。节假日仍可能误报——文案里已注明。
+    """
+    t = now.date()
+    if now.weekday() < 5 and now.hour >= 20:
+        return t
+    return _prev_weekday(t)
+
+
+def weekdays_between(a: date, b: date) -> int:
+    """(a, b] 之间的工作日数（不含 a，含 b）。"""
+    n, d = 0, a
+    while d < b:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return n
+
+
 try:
     _snap_dt = datetime.strptime(_fetch_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
     _snap_age_h = (now_cn - _snap_dt).total_seconds() / 3600
+    _snap_day = _snap_dt.date()
 except Exception:
-    _snap_age_h = None
-# 工作日 15:00 收盘后才算"当日新数据"，其余时段的昨日快照是正常的
-_stale = bool(_snap_age_h is not None and _snap_age_h > 30)
+    _snap_age_h, _snap_day = None, None
+
+_lag_days = weekdays_between(_snap_day, expected_snapshot_date(now_cn)) if _snap_day else None
+_stale = bool(_lag_days is not None and _lag_days >= 2)
+_lag_soft = bool(_lag_days is not None and _lag_days == 1)
+
+# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"
+_mg_asof = mg_v["as_of"] if mg_v else None
+_mg_lag = (_snap_day - _mg_asof).days if (_snap_day and _mg_asof) else None
 
 # ---- 侧边栏：数据来源与刷新（默认收起，不干扰访客）----
 with st.sidebar:
     st.markdown("#### 数据")
     st.caption(f"快照时间 `{_fetch_at}`")
     if _snap_age_h is not None:
-        st.caption(f"距今约 {_snap_age_h:.1f} 小时" + ("（已过期）" if _stale else ""))
+        st.caption(f"距今约 {_snap_age_h:.1f} 小时")
+    if _lag_days is not None:
+        st.caption(f"落后应到快照 {_lag_days} 个工作日" if _lag_days else "已是最新工作日快照")
     st.caption("指数 中证｜利率 中债｜杠杆 东财｜行情 新浪")
     _pw_expected = ""
     try:
@@ -484,123 +947,52 @@ st.markdown(
     f'<div class="clocks">'
     f'<div class="clock"><b>CST</b>{now_cn.strftime("%Y-%m-%d %H:%M")}</div>'
     f'<div class="clock"><b>快照</b>{_fetch_at[5:16] if len(_fetch_at) > 16 else _fetch_at}</div>'
-    f'<div class="clock"><b>指数源</b>{_src_ok}/3</div>'
+    f'<div class="clock"><b>指数源</b>{_src_ok}/{_src_n}</div>'
     f'</div></div>',
     unsafe_allow_html=True,
 )
 
-# --- 数据新鲜度提示：过期时明确标注，不把旧数据显示成"实时" ---
+# --- 数据新鲜度：按「应到快照的工作日」判断，不再用固定的 30 小时 ---
 if _stale:
-    _lim = snap.get("limits") or {}
-    _lim_note = (f"涨跌停取 {_lim.get('date')}（{_lim.get('stale_days', 0)} 天前）"
-                 if _lim.get("date") else "涨跌停数据缺失")
+    _lim_note = (f"涨跌停取 {lim.get('date')}（{lim.get('stale_days', 0)} 天前）"
+                 if lim.get("date") else "涨跌停数据缺失")
     st.markdown(
-        f'<div class="stale-bar">⚠ 快照为 <b>{_fetch_at}</b>（约 {_snap_age_h:.0f} 小时前），'
-        f'不一定是最新交易日的最新数据 · {_lim_note} · '
-        f'数据由 GitHub Actions 每日 17:35 自动更新</div>',
+        f'<div class="stale-bar">⚠ 快照停在 <b>{_fetch_at}</b>，落后应到快照 '
+        f'<b>{_lag_days} 个工作日</b> · {_lim_note} · '
+        f'Actions 应在工作日 19:20 / 21:10 各更新一次；若这几天是法定节假日则属正常</div>',
+        unsafe_allow_html=True,
+    )
+elif _lag_soft:
+    st.markdown(
+        f'<div class="lag-note">今日快照尚未生成（Actions 19:20 起跑）· 当前展示 <b>{_fetch_at}</b> 的收盘数据'
+        f' · 若今日休市则属正常</div>',
         unsafe_allow_html=True,
     )
 
-# --- 行动条：把三层状态翻译成 A 股可执行的动作 ---
-act_color = "#10b981"
-act_title = ""
-act_detail = ""
-chips = []
+if _mg_lag is not None and _mg_lag >= 1:
+    st.markdown(
+        f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 天）——'
+        f'杠杆层用的是前一交易日口径，其余指标为最新收盘</div>',
+        unsafe_allow_html=True,
+    )
 
-_zt_high = (zt is not None and zt >= TH["zt"]["hot"])
-_amt_hot = (amt_ratio is not None and amt_ratio >= TH["amt_ratio"]["crit"])
-_dt_panic = (dt is not None and dt >= TH["dt"]["crit"])
-_lev_hot = (mg_v is not None and mg_v["rzyezb"] >= TH["rzyezb"]["crit"])
-
-if lv_leverage == "red" and _dt_panic:
-    act_color = "#ef4444"
-    act_title = "杠杆踩踏 → 停低吸、降融资仓、等跌停潮退去再谈抄底"
-    act_detail = (f"跌停 {dt} 家已达恐慌区，同时两融占流通市值 {mg_v['rzyezb']:.2f}%（"
-                  f"{mg_v['rzyezb_pct']:.0f} 分位）。A 股这种组合下，第二天常有惯性低开，"
-                  "接飞刀的胜率极低。先看跌停家数是否连续两天回落。")
-    chips = [("停低吸", "red"), ("降融资仓", "red"), ("不接飞刀", "red")]
-elif lv_leverage == "red":
-    act_color = "#ef4444"
-    act_title = "杠杆过热 → 不新增融资、逐步降杠杆，涨不追"
-    act_detail = (f"两融占流通市值 {mg_v['rzyezb']:.2f}%（{mg_v['rzyezb_pct']:.0f} 分位，"
-                  f"2015 峰值 4.70%），5 日净买入 {mg_v['rz_5d']:+.0f} 亿。"
-                  "杠杆推到历史高位后，任何一次回撤都会被强制平仓放大。")
-    chips = [("禁新增融资", "red"), ("逐步降杠杆", "amber"), ("涨不追", "amber")]
-elif _zt_high and _amt_hot:
-    act_color = "#f59e0b"
-    act_title = "情绪高潮 → 涨停家数 + 放量共振，兑现部分浮盈、别再追高"
-    act_detail = (f"涨停 {zt} 家、成交额 {amt_ratio:.2f}x 20 日均值。A 股这种组合多为短期顶部区域的"
-                  "特征，之后常见缩量回踩。")
-    chips = [("部分兑现", "amber"), ("不追高", "red"), ("留底仓", "green")]
-elif lv_valuation == "red":
-    act_color = "#f59e0b"
-    act_title = "赔率偏薄 → 禁加杠杆、只做 T 不加仓，把风险预算留给利率"
-    act_detail = (f"沪深300 ERP {erp_h['erp']:+.2f}% 仅处 {erp_h['erp_pct']:.0f} 分位，"
-                  f"距归零只剩 {erp_buffer_bp:.0f} bp。估值不便宜，赚的是盈利的钱不是估值的钱。")
-    chips = [("禁加杠杆", "red"), ("只做T不加仓", "amber"), ("留现金", "amber")]
-elif lv_trend == "red":
-    act_color = "#ef4444"
-    act_title = "趋势转弱 → 降仓位、停逆向低吸，等广度回到 40% 以上"
-    act_detail = (f"MA60 广度 {ma60:.1f}%、MA20 广度 {ma20:.1f}%，已跌破趋势线。"
-                  "A 股广度破位后通常还有二次探底，别用'跌多了'当买入理由。")
-    chips = [("降仓位", "red"), ("停低吸", "red"), ("等广度修复", "amber")]
-elif "unknown" in all_lv:
-    _miss = [LAYER_META[k]["cn"] for k, v in layers.items() if v["level"] == "unknown"]
-    act_color = "#f59e0b"
-    act_title = f"{'、'.join(_miss)}数据不足 → 维持仓位但禁用杠杆，先补齐数据"
-    act_detail = "核心维度存在缺失，禁止把'看不见'当作'没问题'去加仓。"
-    chips = [("禁加杠杆", "red"), ("仓位不动", "amber"), ("待补数据", "amber")]
-elif all(v == "green" for v in all_lv):
-    act_color = "#10b981"
-    act_title = "三层共振偏多 → 可持股待涨、适度提高仓位，但融资仍要克制"
-    act_detail = (f"杠杆温和（{mg_v['rzyezb']:.2f}%）、赔率偏厚（ERP {erp_h['erp_pct']:.0f} 分位）、"
-                  f"趋势健康（MA60 广度 {ma60:.1f}%）。这是 A 股少见的舒适区。")
-    chips = [("可加仓", "green"), ("持股待涨", "green"), ("融资克制", "amber")]
-else:
-    act_color = "#3b82f6"
-    act_title = "结构分化 → 维持中性仓位，重结构轻指数，别用杠杆赌方向"
-    act_detail = "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最窄的那条线。"
-    chips = [("中性仓位", "amber"), ("重结构", "green"), ("轻指数", "amber")]
-
-if n_unknown >= 2:
-    chips.append((f"{n_unknown} 项缺失", "red"))
-
-# 黄灯不触发强制动作，但必须被看见——否则"杠杆偏热"只是卡片上一行黄字
-_cautions = []
-if lv_leverage == "yellow" and mg_v:
-    _cautions.append(f"杠杆偏热（两融 {mg_v['rzyezb']:.2f}% · {mg_v['rzyezb_pct']:.0f} 分位），不新增融资")
-if lv_trend == "yellow" and ma60 is not None:
-    _cautions.append(f"广度分化（MA60 {ma60:.1f}%），别把'指数没跌'当成持仓没亏")
-if lv_valuation == "yellow" and erp_h:
-    _cautions.append(f"赔率转薄（ERP {erp_h['erp_pct']:.0f} 分位），追高容错率下降")
-if _cautions:
-    act_detail += " ｜ ⚠ " + "；".join(_cautions) + "。"
-    for _c in _cautions:
-        chips.append(("⚠ " + _c.split("（")[0], "amber"))
-
+# --- 行动条：由 decide() 统一生成，文案与触发源严格对应 ---
 st.markdown(
-    f'<div class="action-bar" style="--act:{act_color};">'
+    f'<div class="action-bar" style="--act:{DEC["color"]};">'
     f'<div class="act-left"><span class="act-tag">今日操作</span>'
-    f'<span class="act-title">{act_title}</span></div>'
+    f'<span class="act-title">{DEC["title"]}</span></div>'
     f'<div class="act-chips">'
-    + "".join(f'<span class="chip {c}">{t}</span>' for t, c in chips) +
+    + "".join(f'<span class="chip {c}">{t}</span>' for t, c in DEC["chips"]) +
     f'</div></div>',
     unsafe_allow_html=True,
 )
-st.markdown(f'<div class="note" style="margin:-2px 0 10px 4px;">{act_detail}</div>',
+st.markdown(f'<div class="note" style="margin:-2px 0 10px 4px;">{DEC["detail"]}</div>',
             unsafe_allow_html=True)
 
 
 # =========================================================
-# 6. 三层状态卡
+# 7. 三层状态卡
 # =========================================================
-def _not(v: str, txt: str) -> str:
-    return txt
-
-
-LAYER_ITEMS: dict[str, list] = {}
-
-
 def render_layer(key: str) -> str:
     meta = LAYER_META[key]
     lv = layers[key]["level"]
@@ -608,49 +1000,66 @@ def render_layer(key: str) -> str:
 
     if key == "leverage":
         if mg_v:
-            items.append(("两融余额占比", f"{mg_v['rzyezb']:.2f}%",
-                          f"{mg_v['rzye_yi']:.0f} 亿 · {mg_v['rzyezb_pct']:.0f} 分位（2015 起）"
+            items.append(("两融余额占比", fmt(mg_v["rzyezb"], "%"),
+                          f"{fmt(mg_v['rzye_yi'], ' 亿', 0)} · {_pct_s(mg_v['rzyezb_pct'])}（2015 起）"
                           f" · as-of {str(mg_v['as_of'])[5:]}",
                           grade_high_bad(mg_v["rzyezb"], "rzyezb")))
-            items.append(("两融净买入", f"{mg_v['rz_5d']:+.0f} 亿" if mg_v["rz_5d"] is not None else "—",
-                          f"5 日累计 · 当日 {mg_v['rzjme_yi']:+.0f} 亿",
-                          grade_high_bad(abs(mg_v["rz_5d"]) if mg_v["rz_5d"] is not None else None,
-                                         "rzjme5")))
+            _d = "加杠杆追高" if (mg_v["rz_5d"] or 0) >= 0 else "去杠杆 / 强平"
+            items.append(("两融净买入",
+                          fmt(mg_v["rz_5d"], " 亿", 0, True),
+                          f"5 日累计 · {_d} · 当日 {fmt(mg_v['rzjme_yi'], ' 亿', 0, True)}",
+                          grade_rz5d(mg_v["rz_5d"])))
         else:
             items.append(("两融余额占比", "—", "数据缺失", "unknown"))
+            items.append(("两融净买入", "—", "数据缺失", "unknown"))
+        items.append(("融资买入占比", fmt(rz_buy, "%"),
+                      (f"融资买入额 ÷ 全A成交额 · {_pct_s(rz_buy_pct)}"
+                       + (f" · as-of {str(rz_buy_asof)[5:]}" if rz_buy_asof else "")),
+                      grade_high_bad(rz_buy, "rz_buy")))
+        _amt_state = ("过热" if (amt_ratio is not None and amt_ratio >= TH["amt_ratio"]["warn"])
+                      else ("地量" if (amt_ratio is not None and amt_ratio <= TH["amt_dry"]["warn"])
+                            else "正常"))
+        items.append(("成交额强度", fmt(amt_ratio, "x"),
+                      f"全A成交额 {fmt(amt_yi, ' 亿', 0)} · {_pct_s(amt_pct)} · {_amt_state}"
+                      "（地量只提示、不判级）",
+                      grade_high_bad(amt_ratio, "amt_ratio")))
         items.append(("涨停 / 跌停", f"{zt if zt is not None else '—'} / {dt if dt is not None else '—'}",
                       f"涨停≥{TH['zt']['hot']} 亢奋 · 跌停≥{TH['dt']['crit']} 恐慌",
                       grade_high_bad(dt, "dt")))
     elif key == "valuation":
         if erp_h:
-            items.append(("沪深300 ERP", f"{erp_h['erp']:+.2f}%",
-                          f"PE {erp_h['pe']:.2f}（{erp_h['pe_pct']:.0f} 分位）· "
-                          f"10Y {erp_h['y10']:.2f}% · ERP {erp_h['erp_pct']:.0f} 分位",
-                          grade_low_bad(erp_h["erp_pct"], "erp_pct")))
-            items.append(("10Y 利率缓冲", f"{erp_buffer_bp:+.0f} bp",
-                          "10Y 再上行这么多，ERP 归零",
-                          grade_low_bad(erp_buffer_bp, "erp_buffer")))
+            items.append(("沪深300 ERP", fmt(erp_h["erp"], "%", 2, True),
+                          f"PE {fmt(erp_h['pe'])} · 10Y {fmt(erp_h['y10'], '%')} · "
+                          f"ERP {_pct_s(erp_h['erp_pct'])}（3年 {_pct_s(erp_h['erp_pct_3y'])}）",
+                          worst_of(grade_low_bad(erp_h["erp_pct"], "erp_pct"),
+                                   grade_low_bad(erp_h["erp_pct_3y"], "erp_pct_3y"))))
+            items.append(("沪深300 PE 分位", _pct_s(erp_h["pe_pct"]),
+                          f"PE {fmt(erp_h['pe'])} · 与 ERP 分位背离 "
+                          f"{fmt((erp_h['erp_pct'] or 0) - (erp_h['pe_pct'] or 0), '', 0, True)} 个分位",
+                          grade_high_bad(erp_h["pe_pct"], "pe_pct")))
         else:
             items.append(("沪深300 ERP", "—", "数据缺失", "unknown"))
+            items.append(("沪深300 PE 分位", "—", "数据缺失", "unknown"))
         if erp_s:
-            items.append(("中证1000 ERP", f"{erp_s['erp']:+.2f}%",
-                          f"PE {erp_s['pe']:.2f}（{erp_s['pe_pct']:.0f} 分位）· "
-                          f"ERP {erp_s['erp_pct']:.0f} 分位",
-                          grade_low_bad(erp_s["erp_pct"], "erp_pct")))
+            items.append(("中证1000 ERP", fmt(erp_s["erp"], "%", 2, True),
+                          f"PE {fmt(erp_s['pe'])}（{_pct_s(erp_s['pe_pct'])}）· "
+                          f"ERP {_pct_s(erp_s['erp_pct'])}（3年 {_pct_s(erp_s['erp_pct_3y'])}）",
+                          worst_of(grade_low_bad(erp_s["erp_pct"], "erp_pct"),
+                                   grade_low_bad(erp_s["erp_pct_3y"], "erp_pct_3y"))))
         else:
             items.append(("中证1000 ERP", "—", "数据缺失", "unknown"))
     else:
-        items.append(("均线广度", f"{ma20:.1f}% / {ma60:.1f}%" if ma20 is not None and ma60 is not None else "—",
+        items.append(("均线广度",
+                      f"{fmt(ma20, '%', 1)} / {fmt(ma60, '%', 1)}",
                       f"MA20 / MA60 · 样本 {br.get('valid60', '—')} 只 · as-of {br.get('as_of', '—')}",
-                      grade_low_bad(ma60, "ma60") if ma60 is not None else "unknown"))
-        items.append(("大小盘相对", f"{style20:+.2f}%" if style20 is not None else "—",
+                      worst_of(grade_low_bad(ma20, "ma20"), grade_low_bad(ma60, "ma60"))))
+        items.append(("大小盘相对", fmt(style20, "%", 2, True),
                       "中证1000 ÷ 沪深300 · 20 日变化",
                       grade_low_bad(style20, "style20")))
-        items.append(("成交额强度", f"{amt_ratio:.2f}x" if amt_ratio is not None else "—",
-                      "沪深300 成交额 ÷ 20 日均值",
-                      grade_high_bad(amt_ratio, "amt_ratio")))
+        items.append(("微盘相对", fmt(micro20, "%", 2, True),
+                      "中证2000 ÷ 沪深300 · 20 日变化（暴跌=踩踏 / 暴涨=拥挤）",
+                      grade_band(micro20, "micro20")))
 
-    LAYER_ITEMS[key] = items
     rows = ""
     for name, val, note, ilv in items:
         tip = TIP.get(name)
@@ -675,8 +1084,8 @@ st.markdown(
     + '</div>',
     unsafe_allow_html=True,
 )
-_n_items = sum(len(v) for v in LAYER_ITEMS.values())
-_n_unk_items = sum(1 for v in LAYER_ITEMS.values() for it in v if it[3] == "unknown")
+_n_items = DEC["n_items"]
+_n_unk_items = DEC["n_unknown"]
 st.markdown(
     f'<div class="note" style="margin:0 0 8px 4px;">'
     f'判定项 <b style="color:#e2e8f0;">{_n_items - _n_unk_items}/{_n_items}</b>'
@@ -687,7 +1096,7 @@ st.markdown(
 
 
 # =========================================================
-# 7. 政策与交割日历（替代美股版的 Polymarket 停摆赔率）
+# 8. 政策与交割日历（替代美股版的 Polymarket 停摆赔率）
 # =========================================================
 def _third_friday(y: int, m: int) -> date:
     d = date(y, m, 1)
@@ -748,7 +1157,7 @@ st.markdown(
 
 
 # =========================================================
-# 8. KPI 行
+# 9. KPI 行
 # =========================================================
 def idx_last(key: str):
     df = idx.get(key)
@@ -764,17 +1173,23 @@ hs_c, hs_chg, hs_d = idx_last("hs300")
 zz_c, zz_chg, zz_d = idx_last("zz1000")
 kpi = []
 kpi.append(("沪深300", f"{hs_c:,.0f}" if hs_c else "—", hs_chg, f"as-of {hs_d}" if hs_d else ""))
-kpi.append(("中证1000", f"{zz_c:,.0f}" if zz_c else "—", zz_chg, f"小盘代表" ))
+kpi.append(("中证1000", f"{zz_c:,.0f}" if zz_c else "—", zz_chg, "小盘代表"))
 kpi.append(("10Y 国债", f"{y10_shown:.2f}%" if y10_shown is not None else "—", None,
             (f"as-of {y10_asof}" if y10_asof else "")
             + (" · 历史极低区" if y10_shown is not None and y10_shown < 2.0 else "")))
-kpi.append(("两融占流通市值", f"{mg_v['rzyezb']:.2f}%" if mg_v else "—", None,
-            f"{mg_v['rzyezb_pct']:.0f} 分位" if mg_v else "数据缺失"))
+kpi.append(("两融占流通市值", fmt(mg_v["rzyezb"], "%") if mg_v else "—", None,
+            (f"{_pct_s(mg_v['rzyezb_pct'])}" if mg_v else "数据缺失")
+            + (f" · as-of {str(_mg_asof)[5:]}" if _mg_asof else "")))
+kpi.append(("融资买入占比", fmt(rz_buy, "%"), None,
+            f"{_pct_s(rz_buy_pct)} · 情绪流量" if rz_buy is not None else "数据缺失"))
 _lim_date = (snap.get("limits") or {}).get("date") or ""
 _lim_sub = (f"as-of {_lim_date[4:6]}-{_lim_date[6:8]}" if len(_lim_date) == 8 else "日期未知")
 kpi.append(("涨停 / 跌停", f"{zt}/{dt}" if zt is not None else "—", None, _lim_sub))
-kpi.append(("沪深300 ERP", f"{erp_h['erp']:+.2f}%" if erp_h else "—", None,
-            f"{erp_h['erp_pct']:.0f} 分位" if erp_h else ""))
+kpi.append(("全A成交额", f"{amt_yi:,.0f} 亿" if amt_yi is not None else "—", None,
+            (f"{fmt(amt_ratio, 'x')} 20日均值 · {_pct_s(amt_pct)}"
+             if amt_ratio is not None else "数据缺失")))
+kpi.append(("沪深300 ERP", fmt(erp_h["erp"], "%", 2, True) if erp_h else "—", None,
+            f"{_pct_s(erp_h['erp_pct'])} · PE {_pct_s(erp_h['pe_pct'])}" if erp_h else ""))
 
 _kpi_html = ""
 for lbl, val, chg, sub in kpi:
@@ -790,7 +1205,7 @@ st.markdown(f'<div class="kpi-grid">{_kpi_html}</div>', unsafe_allow_html=True)
 
 
 # =========================================================
-# 9. 距阈值缓冲表（A 股关键位）
+# 10. 距阈值缓冲表（A 股关键位）
 # =========================================================
 buf_rows = []
 
@@ -811,40 +1226,50 @@ def tone_of(u: float) -> str:
 if mg_v:
     w, c = TH["rzyezb"]["warn"], TH["rzyezb"]["crit"]
     gap = c - mg_v["rzyezb"]
-    add_row("两融占比 → 过热线", f"{mg_v['rzyezb']:.2f}%", f"{c:.2f}%",
-            f"{gap:+.2f} pp", 1 - gap / (c - w),
+    add_row("两融占比 → 过热线", fmt(mg_v["rzyezb"], "%"), fmt(c, "%"),
+            fmt(gap, " pp", 2, True), 1 - gap / (c - w),
             "推到这里融资盘极易被强平放大回撤", tone_of(1 - gap / (c - w)))
+
+if rz_buy is not None:
+    w, c = TH["rz_buy"]["warn"], TH["rz_buy"]["crit"]
+    gap = c - rz_buy
+    add_row("融资买入占比 → 过热", fmt(rz_buy, "%"), fmt(c, "%"),
+            fmt(gap, " pp", 2, True), 1 - gap / (c - w),
+            "短线情绪到这条线，之后多为缩量回踩", tone_of(1 - gap / (c - w)))
 
 if dt is not None:
     c = TH["dt"]["crit"]
     gap = c - dt
-    add_row("跌停家数 → 恐慌线", f"{dt}", f"{c}", f"{gap:+.0f} 家", 1 - gap / c,
-            "超过这条线通常还有二次探底", tone_of(1 - gap / c))
+    add_row("跌停家数 → 恐慌线", fmt(dt, "", 0), fmt(c, "", 0), fmt(gap, " 家", 0, True),
+            1 - gap / c, "超过这条线通常还有二次探底", tone_of(1 - gap / c))
 
-if erp_h:
-    w, c = TH["erp_pct"]["warn"], TH["erp_pct"]["crit"]
-    gap = erp_h["erp_pct"] - c
-    add_row("ERP 分位 → 赔率红线", f"{erp_h['erp_pct']:.0f} 分位", f"{c:.0f} 分位",
-            f"{gap:+.0f} 分位", 1 - gap / (w - c),
-            "跌破这条线就是历史上最贵的 20% 时段", tone_of(1 - gap / (w - c)))
-
-if erp_buffer_bp is not None:
-    w, c = TH["erp_buffer"]["warn"], TH["erp_buffer"]["crit"]
-    add_row("ERP → 归零", f"{erp_buffer_bp:+.0f} bp", "0 bp", f"{erp_buffer_bp:+.0f} bp",
-            1 - (erp_buffer_bp - c) / (w - c),
-            "10Y 上行这么多，股票相对债券就没补偿了", tone_of(1 - (erp_buffer_bp - c) / (w - c)))
+if erp_h and erp_gap_bp is not None:
+    # 阈值改成「近 3 年 ERP 的 20 分位」，不再是写死的 0 bp / 80 bp
+    w_bp, c_bp = erp_h["warn_bp"], erp_h["floor_bp"]
+    erp_bp = erp_h["erp"] * 100
+    add_row("ERP → 3年20分位", fmt(erp_bp, " bp", 0, True), fmt(c_bp, " bp", 0),
+            fmt(erp_gap_bp, " bp", 0, True),
+            1 - (erp_bp - c_bp) / (w_bp - c_bp) if w_bp > c_bp else 0.0,
+            "跌破就是近三年最贵的 20% 时段，赔率红线", 
+            tone_of(1 - (erp_bp - c_bp) / (w_bp - c_bp) if w_bp > c_bp else 0.0))
 
 if ma60 is not None:
     w, c = TH["ma60"]["warn"], TH["ma60"]["crit"]
     gap = ma60 - c
-    add_row("MA60 广度 → 趋势线", f"{ma60:.1f}%", f"{c:.0f}%", f"{gap:+.1f} pp",
+    add_row("MA60 广度 → 趋势线", fmt(ma60, "%", 1), fmt(c, "%", 0), fmt(gap, " pp", 1, True),
             1 - gap / (w - c), "跌破这条线，趋势型资金会系统性减仓", tone_of(1 - gap / (w - c)))
 
 if amt_ratio is not None:
     w, c = TH["amt_ratio"]["warn"], TH["amt_ratio"]["crit"]
     gap = c - amt_ratio
-    add_row("成交额 → 过热线", f"{amt_ratio:.2f}x", f"{c:.2f}x", f"{gap:+.2f}x",
+    add_row("全A成交额 → 过热线", fmt(amt_ratio, "x"), fmt(c, "x"), fmt(gap, "x", 2, True),
             1 - gap / (c - w), "放量到这条线多为情绪高潮", tone_of(1 - gap / (c - w)))
+
+if amt_ratio is not None:
+    w, c = TH["amt_dry"]["warn"], TH["amt_dry"]["crit"]
+    gap = amt_ratio - c
+    add_row("全A成交额 → 地量线", fmt(amt_ratio, "x"), fmt(c, "x"), fmt(gap, "x", 2, True),
+            1 - gap / (w - c), "缩到这里 3–5 日内多半选方向", tone_of(1 - gap / (w - c)))
 
 buf_rows.sort(key=lambda r: -r["urg"])
 _top, _rest = buf_rows[:3], buf_rows[3:]
@@ -873,7 +1298,7 @@ st.markdown(
 
 
 # =========================================================
-# 10. 图表
+# 11. 图表
 # =========================================================
 _LAYOUT = dict(
     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -899,8 +1324,9 @@ with c1:
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
         fig.update_yaxes(ticksuffix="%")
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-        st.caption(f"ERP = 100 ÷ PE − 10Y。当前 {erp_h['erp']:+.2f}%（{erp_h['erp_pct']:.0f} 分位）。"
-                   f"虚线为 0%，点线为 20 分位（赔率红线）。样本 {erp_h['n']} 个交易日。")
+        st.caption(f"ERP = 100 ÷ PE − 10Y。当前 {erp_h['erp']:+.2f}%（全历史 {_pct_s(erp_h['erp_pct'])}、"
+                   f"近 3 年 {_pct_s(erp_h['erp_pct_3y'])}）。虚线为 0%，点线为全历史 20 分位。"
+                   f"样本 {erp_h['n']} 个交易日。")
     else:
         st.info("ERP 数据不足（指数 PE 或国债收益率缺失）。")
 
@@ -915,44 +1341,78 @@ with c2:
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
         fig.update_yaxes(ticksuffix="%")
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-        st.caption(f"当前 {mg_v['rzyezb']:.2f}%（{mg_v['rzyezb_pct']:.0f} 分位）。"
-                   f"红虚线 {TH['rzyezb']['crit']:.2f}% 为过热线，2015 牛市峰值 4.70%。")
+        st.caption(f"当前 {fmt(mg_v['rzyezb'], '%')}（{_pct_s(mg_v['rzyezb_pct'])}）。"
+                   f"红虚线 {TH['rzyezb']['crit']:.2f}% 为过热线，2015 牛市峰值 4.70%。"
+                   "存量占比很钝，看流量请配合「融资买入占比」。")
     else:
         st.info("两融数据不足。")
 
-if idx.get("hs300") is not None and idx.get("zz1000") is not None:
-    a = idx["hs300"].set_index("date")["close"].astype(float)
-    b = idx["zz1000"].set_index("date")["close"].astype(float)
-    j = pd.concat([a.rename("hs300"), b.rename("zz1000")], axis=1, sort=False).dropna().tail(500)
-    if not j.empty:
-        norm = j / j.iloc[0] * 100
+c3, c4 = st.columns(2)
+
+with c3:
+    if amt_series is not None and not amt_series.empty:
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=norm.index, y=norm["hs300"], name="沪深300",
-                                 line=dict(color="#60a5fa", width=1.5)))
-        fig.add_trace(go.Scatter(x=norm.index, y=norm["zz1000"], name="中证1000",
-                                 line=dict(color="#f59e0b", width=1.5)))
-        fig.update_layout(title=dict(text="大小盘走势（近 2 年，起点归一 100）"
-                                          f" · 20 日相对强度 {style20:+.2f}%" if style20 is not None else
-                                     "大小盘走势（近 2 年，起点归一 100）",
-                                     font=dict(size=12, color="#e2f0e0")), **_LAYOUT)
+        fig.add_trace(go.Scatter(x=amt_series.index, y=amt_series.values, mode="lines",
+                                 name="全A成交额 / 20日均值",
+                                 line=dict(color="#a78bfa", width=1.4)))
+        fig.add_hline(y=TH["amt_ratio"]["crit"], line=dict(color="#ef4444", width=1, dash="dash"))
+        fig.add_hline(y=TH["amt_dry"]["crit"], line=dict(color="#10b981", width=1, dash="dot"))
+        fig.update_layout(title=dict(text="全A成交额强度（中证全指 ÷ 20 日均值）",
+                                     font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
+        fig.update_yaxes(ticksuffix="x")
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-        st.caption("两条线背离说明风格切换。小盘持续跑输时，'指数没跌'不代表持仓没亏。")
+        st.caption(f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}，成交额 {fmt(amt_yi, ' 亿', 0)}）。"
+                   f"红虚线 {TH['amt_ratio']['crit']:.2f}x 为情绪高潮，绿点线 "
+                   f"{TH['amt_dry']['crit']:.2f}x 为地量。用全 A 而不是沪深300——"
+                   "国家队护盘扫货 ETF 会把沪深300 顶到 2x，那是见底不是过热。")
+    else:
+        st.info("全A成交额数据不足（中证全指行情缺失）。")
+
+with c4:
+    if idx.get("hs300") is not None and idx.get("zz1000") is not None:
+        a = idx["hs300"].set_index("date")["close"].astype(float)
+        b = idx["zz1000"].set_index("date")["close"].astype(float)
+        cols = {"hs300": a, "zz1000": b}
+        if idx.get("zz2000") is not None:
+            cols["zz2000"] = idx["zz2000"].set_index("date")["close"].astype(float)
+        j = pd.concat(cols, axis=1, sort=False).dropna().tail(500)
+        if not j.empty:
+            norm = j / j.iloc[0] * 100
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=norm.index, y=norm["hs300"], name="沪深300",
+                                     line=dict(color="#60a5fa", width=1.5)))
+            fig.add_trace(go.Scatter(x=norm.index, y=norm["zz1000"], name="中证1000",
+                                     line=dict(color="#f59e0b", width=1.5)))
+            if "zz2000" in norm.columns:
+                fig.add_trace(go.Scatter(x=norm.index, y=norm["zz2000"], name="中证2000（微盘）",
+                                         line=dict(color="#a78bfa", width=1.2, dash="dot")))
+            _sub = " · ".join(x for x in (
+                f"20 日：小盘 {fmt(style20, '%', 1, True)}" if style20 is not None else "",
+                f"微盘 {fmt(micro20, '%', 1, True)}" if micro20 is not None else "",
+            ) if x)
+            fig.update_layout(title=dict(text="大小盘 / 微盘走势（近 2 年，起点归一 100）"
+                                              + (f" · {_sub}" if _sub else ""),
+                                         font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
+            st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+            st.caption("三条线背离说明风格切换。小盘与微盘同时跑输时，「指数没跌」不代表持仓没亏；"
+                       "微盘单独塌陷往往是流动性危机的先行信号。")
 
 
 # =========================================================
-# 11. 页脚
+# 12. 页脚
 # =========================================================
 _asof_idx = hs_d or "—"
 st.markdown(
     f'<div class="note" style="margin-top:14px;padding-top:10px;'
     f'border-top:1px solid rgba(148,163,184,.14);">'
-    f'数据：中证指数官网（指数行情+滚动 PE）· 中债估值中心（10Y 国债）· '
-    f'东方财富（两融 / 涨跌停池）· 新浪财经（全 A 列表 / 个股日线）<br>'
+    f'数据：中证指数官网（沪深300 / 中证1000 / 中证全指 / 中证2000 行情+滚动 PE）· '
+    f'中债估值中心（10Y 国债）· 东方财富（两融余额 / 融资买入额 / 涨跌停池）· '
+    f'新浪财经（全 A 列表 / 个股日线）<br>'
     f'指数 as-of <b style="color:#cbd5e1;">{_asof_idx}</b> · '
     f'广度 as-of <b style="color:#cbd5e1;">{br.get("as_of", "—")}</b> · '
-    f'两融 as-of <b style="color:#cbd5e1;">{mg_v["as_of"] if mg_v else "—"}</b> · '
+    f'两融 as-of <b style="color:#cbd5e1;">{_mg_asof or "—"}</b> · '
     f'快照 {_fetch_at}<br>'
-    f'阈值按 2016 年以来实测分位标定（两融 2015 起）。'
+    f'阈值按 2016 年以来实测分位标定（两融 2015 起，成交额/融资买入占比用中证全指口径）。'
     f'本页为状态仪表盘，不构成投资建议。</div>',
     unsafe_allow_html=True,
 )
