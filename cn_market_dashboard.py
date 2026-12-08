@@ -822,6 +822,10 @@ for key in ("hs300", "zz1000"):
     j["erp"] = 100 / j["pe"] - j["y10"]
     cur = j.iloc[-1]
     s3 = j["erp"].tail(750)                     # 近 3 年（约 750 个交易日）
+    _y10_med = float(j["y10"].median())
+    # ERP 高到底来自「PE 低」还是「利率低」？把利率换成中位数重算一遍就能拆开。
+    # 这一项是下面那张图说明文字的核心——不拆开，就没法说清"便宜"是谁给的。
+    _erp_at_med = float(100 / cur["pe"] - _y10_med)
     erp_info[key] = {
         "pe": float(cur["pe"]), "y10": float(cur["y10"]), "erp": float(cur["erp"]),
         "erp_pct": pct_rank(j["erp"], float(cur["erp"])),
@@ -830,7 +834,11 @@ for key in ("hs300", "zz1000"):
         # 近 3 年 ERP 的 40 / 20 分位（bp），给缓冲表当动态阈值用
         "warn_bp": round(float(s3.quantile(0.40)) * 100, 0),
         "floor_bp": round(float(s3.quantile(0.20)) * 100, 0),
-        "series": j["erp"], "as_of": j.index[-1].date(),
+        "series": j["erp"], "series_pe": j["pe"], "as_of": j.index[-1].date(),
+        # 利率归中位后的 ERP 及其分位：用来回答"如果利率回到常态，这个估值还便宜吗"
+        "y10_med": _y10_med, "erp_at_med_y10": _erp_at_med,
+        "erp_pct_at_med_y10": pct_rank(j["erp"], _erp_at_med),
+        "pe_med": float(j["pe"].median()),
         "n": len(j),
     }
 
@@ -1761,7 +1769,8 @@ with c3:
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=sr.index, y=sr.values, mode="lines", name="两融占流通市值",
                                  line=dict(color="#f59e0b", width=1.6)))
-        fig.add_hline(y=TH["rzyezb"]["crit"], line=dict(color="#ef4444", width=1, dash="dash"))
+        # 3.20% 那条红线（2015 场外配资时代的过热线）在这个窗口里永远碰不到，删掉——
+        # 一条从不被触及的线不是"警戒线"，只是装饰。只留 p90 这条当下可比的。
         fig.add_hline(y=TH["rzyezb"]["warn"], line=dict(color="#f59e0b", width=0.9, dash="dot"))
         fig.update_layout(title=dict(text="③ 融资余额 ÷ 流通市值（存量杠杆）",
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
@@ -1771,10 +1780,10 @@ with c3:
                    f"流量温度计 融资买入占比 {fmt(rz_buy, '%')}（{_pct_s(rz_buy_pct)}，"
                    f"{TH['rz_buy']['warn']:.1f}/{TH['rz_buy']['crit']:.1f} 为偏高/过热）。"
                    "**看什么**：看斜率不看高度——连续陡升=情绪升温，缓降=去杠杆。"
-                   f"红虚线 {TH['rzyezb']['crit']:.2f}% 是 2015 场外配资时代的过热线，"
-                   f"2016 年后流通市值扩容把它压到 2.0-2.6%，基本摸不到；"
-                   f"橙点线 {TH['rzyezb']['warn']:.2f}%（p90）才是当下可比的偏高线。"
-                   "存量占比很钝，想知道「今天有没有人在加杠杆」请看融资买入占比。")
+                   f"橙点线 {TH['rzyezb']['warn']:.2f}%（p90）是当下可比的偏高线；"
+                   "3.20% 那条历史过热线已删——2016 年后流通市值扩容把它压到 2.0-2.6%，"
+                   "画在图上永远不会被碰到。存量占比很钝，"
+                   "想知道「今天有没有人在加杠杆」请看融资买入占比。")
     else:
         st.info("两融数据不足。")
 
@@ -1785,19 +1794,35 @@ with c4:
         q20 = float(s_all.quantile(0.2))          # 全历史 20 分位，不随显示窗口变化
         s = _clip(s_all)
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=s.index, y=s.values, mode="lines", name="沪深300 ERP",
+        fig.add_trace(go.Scatter(x=s.index, y=s.values, mode="lines", name="ERP（左轴）",
                                  line=dict(color="#60a5fa", width=1.6)))
-        fig.add_hline(y=0, line=dict(color="#ef4444", width=1, dash="dash"))
+        # 0% 那条红线自 2016 年以来从没被碰到过（p10 也有 +3.08%），画上去只是装饰，删掉。
         fig.add_hline(y=q20, line=dict(color="#f59e0b", width=0.8, dash="dot"))
-        fig.update_layout(title=dict(text=f"④ 沪深300 股权风险溢价（10Y 国债 {y10_shown:.2f}%）",
+        # 右轴放 PE：ERP = 100÷PE − 10Y，只看 ERP 分不清"便宜"是 PE 低给的还是利率低给的。
+        # 两条线一起看才拆得开——PE 也在中位而 ERP 高分位，就是利率给的便宜。
+        _pe = _clip(erp_h["series_pe"])
+        fig.add_trace(go.Scatter(x=_pe.index, y=_pe.values, mode="lines", name="PE（右轴）",
+                                 line=dict(color="#94a3b8", width=1.1, dash="dot"),
+                                 yaxis="y2"))
+        fig.update_layout(title=dict(text=f"④ 沪深300 ERP 与 PE（10Y 国债 {y10_shown:.2f}%）",
                                      font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
         fig.update_yaxes(ticksuffix="%")
+        fig.update_layout(yaxis2=dict(overlaying="y", side="right", showgrid=False,
+                                      ticksuffix="x", tickfont=dict(color="#94a3b8", size=10)))
         st.plotly_chart(_fix_axis(fig), width="stretch", config={"displayModeBar": False})
-        st.caption(f"当前 {erp_h['erp']:+.2f}%（全历史 {_pct_s(erp_h['erp_pct'])}、"
-                   f"近 3 年 {_pct_s(erp_h['erp_pct_3y'])}、PE {_pct_s(erp_h['pe_pct'])}）。"
-                   f"**看什么**：看蓝线方向（往下走=变贵）和橙点线（全历史 20 分位 {q20:.2f}%）。"
-                   "红虚线 0% 自 2016 年以来从没碰到过（p10 也有 +3.08%），它是理论参照不是信号。"
-                   "ERP 高不等于便宜——只有 PE 分位也低才是真便宜，否则就是利率塌下来的便宜。")
+        _rate_gap = erp_h["erp"] - erp_h["erp_at_med_y10"]
+        st.caption(
+            f"当前 ERP {erp_h['erp']:+.2f}%（全历史 {_pct_s(erp_h['erp_pct'])}、"
+            f"近 3 年 {_pct_s(erp_h['erp_pct_3y'])}）；PE {erp_h['pe']:.2f} 倍"
+            f"（{_pct_s(erp_h['pe_pct'])}，中位 {erp_h['pe_med']:.2f}）。"
+            f"**看什么**：蓝线往下走 = 相对债券变贵，即赔率变差——它说的是"
+            "「新钱买股票不如买债券划算」，**不是卖出信号**，也不等于看空。"
+            f"**为什么高 ERP 不算真便宜**：这 {erp_h['erp']:.2f} 个点里有 {_rate_gap:.2f} 个点"
+            f"是 10Y {y10_shown:.2f}% 低于中位 {erp_h['y10_med']:.2f}% 给的；"
+            f"若利率回到中位、PE 不变，ERP 只有 {erp_h['erp_at_med_y10']:+.2f}%"
+            f"（约 {_pct_s(erp_h['erp_pct_at_med_y10'])}）。灰点线是 PE（右轴）："
+            "PE 在中位而 ERP 高分位 = 便宜是利率给的，不是盈利变好；"
+            "只有 ERP 高分位 **且** PE 低分位，才是真便宜。")
     else:
         st.info("ERP 数据不足（指数 PE 或国债收益率缺失）。")
 
