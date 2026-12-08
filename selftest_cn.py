@@ -26,8 +26,9 @@ SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
               "parse_tencent_quote", "in_session", "rt_bar_html", "rt_state",
-              "diff_snapshots", "detect_state_transitions",
+              "diff_snapshots", "detect_state_transitions", "_noise_masks", "_dir_of",
               "fmt_dir", "join_deltas", "delta_n", "pct_rank_series", "_hist_val_delta",
+              "hist_known_layers",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
@@ -572,6 +573,23 @@ _r = dtr([{"date": "2026-12-08", "leverage": "red"},
           {"date": "2026-12-01", "leverage": "green"}], date(2026, 12, 8))
 check("乱序输入也能正确排序", _r["status"], "latest")
 
+# 去抖：只闪一期的灯不算状态变化。实测杠杆层 42% 的灯段只有 1 天（两融 5 日净买入
+# 在阈值附近抖），不滤掉这条会永远显示「今天刚变」。
+_blip = [{"date": "2026-12-01", "leverage": "green"},
+         {"date": "2026-12-02", "leverage": "green"},
+         {"date": "2026-12-03", "leverage": "red"},      # 只闪一天
+         {"date": "2026-12-04", "leverage": "green"},
+         {"date": "2026-12-08", "leverage": "green"}]
+check("A→B→A 的单日脉冲不算跃迁", dtr(_blip, date(2026, 12, 8))["status"], "stable")
+_hold = _blip[:2] + [{"date": "2026-12-03", "leverage": "red"},
+                     {"date": "2026-12-04", "leverage": "red"},
+                     {"date": "2026-12-08", "leverage": "red"}]
+check("持续两期以上的变化仍算跃迁",
+      dtr(_hold, date(2026, 12, 8))["last"]["date"], "2026-12-03")
+check("held 记「已持续几个交易日」", dtr(_hold, date(2026, 12, 8))["last"]["held"], 3)
+check("末期刚变 held=1", dtr(_hold[:4] + [{"date": "2026-12-08", "leverage": "green"}],
+                            date(2026, 12, 8))["last"]["held"], 1)
+
 print()
 print("=" * 64)
 print("[16f] 5 日 / 20 日变化：方向语义与边界")
@@ -647,6 +665,58 @@ check("每层四态齐全",
           for m in ns["LAYER_META"].values()), True)
 check("LEVEL_RANK 绿>黄>红", ns["LEVEL_RANK"]["green"] > ns["LEVEL_RANK"]["yellow"]
       > ns["LEVEL_RANK"]["red"], True)
+
+print()
+print("=" * 64)
+print("[19] 历史判级归档（cache/state_hist.json）")
+print("=" * 64)
+# 归档是「CSV 回溯出来的历史判级」，页面读它来回答「上次跃迁是哪天」。
+# 这里守两件事：① 结构完整、② 它确实覆盖了 CSV 的整段历史（不是只剩最近几天）。
+hkl = ns["hist_known_layers"]
+check("趋势层 unknown → 只认另外两层",
+      hkl([{"leverage": "green", "valuation": "red", "trend": "unknown"}] * 3),
+      ["leverage", "valuation"])
+check("三层都有值 → 三层全认",
+      hkl([{"leverage": "green", "valuation": "red", "trend": "yellow"}] * 3),
+      ["leverage", "valuation", "trend"])
+check("空历史 → 空列表", hkl([]), [])
+
+HIST = SRC.parent / "cache" / "state_hist.json"
+check_true("归档文件存在", HIST.exists(), "先跑 py cn_hist.py")
+if HIST.exists():
+    import json as _json
+    _doc = _json.loads(HIST.read_text(encoding="utf-8"))
+    _es = _doc.get("entries") or []
+    check("n 与 entries 条数一致", _doc.get("n"), len(_es))
+    _ds = [e.get("date") for e in _es]
+    check("日期严格升序且不重复", _ds == sorted(set(_ds)), True)
+    check_true("覆盖到 2016 年初（不是只剩最近几天）", len(_es) >= 2000, f"实际 {len(_es)} 期")
+    check_true("end 不晚于今天", (_doc.get("end") or "9999") <= date.today().isoformat(),
+               str(_doc.get("end")))
+    _bad = [e["date"] for e in _es
+            if any(e.get(k) not in ("green", "yellow", "red", "unknown")
+                   for k in ("leverage", "valuation", "trend"))]
+    check("每期三层都是合法等级", _bad[:3], [])
+    check("n_snap 与「有均线广度的期数」一致",
+          _doc.get("n_snap"), sum(1 for e in _es if (e.get("vals") or {}).get("ma60") is not None))
+    # 归档落后是运维问题（Actions 失败），不该让逻辑自测变红，只提示。
+    _csv_end = None
+    try:
+        _csv_end = pd.read_csv(SRC.parent / "cache" / "idx_all_a.csv")["date"].iloc[-1]
+    except Exception:
+        pass
+    if _csv_end and (_doc.get("end") or "") < str(_csv_end)[:10]:
+        print(f"  WARN  归档 end={_doc.get('end')} 落后于 CSV {str(_csv_end)[:10]}"
+              f"（页面会现场补算最近几期，但建议重跑 py cn_hist.py）")
+
+# cn_hist.py 靠 AST 从看板里抽纯函数重建历史；函数一旦改名/挪走，重建就会静默失败，
+# 所以这里直接断言「它要的符号在看板里都还在」。
+import cn_hist  # noqa: E402
+_names = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+_names |= {t.id for n in tree.body if isinstance(n, ast.Assign)
+           for t in n.targets if isinstance(t, ast.Name)}
+check("cn_hist 需要的符号在看板里齐全",
+      sorted((cn_hist.PURE_FUNCS | cn_hist.PURE_ASSIGN) - _names), [])
 
 print()
 print("=" * 64)

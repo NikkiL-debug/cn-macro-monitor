@@ -663,29 +663,77 @@ def diff_snapshots(prev: dict, cur: dict) -> dict:
             "layer_jump_map": jump_map, "dir": worst}
 
 
+def _noise_masks(clean: list) -> dict:
+    """标出「单期脉冲」的两端：A→B 的 B 与随后的 B→A 都算噪声。
+
+    2026-12 把历史补到 2016 之后实测出来的：杠杆层 345 个灯段里 **42% 只有 1 天**、
+    中位段长 2 天 —— 根源是「两融 5 日净买入」本身就在阈值附近来回抖。
+    不滤掉这些单日脉冲，这条会永远显示「今天刚变」，真正的持续变化反而被淹掉。
+    """
+    keys = ["leverage", "valuation", "trend"] + [f"it:{k}" for k in ITEM_CN]
+    masks: dict = {}
+    n = len(clean)
+    for k in keys:
+        if k.startswith("it:"):
+            vals = [(h.get("items") or {}).get(k[3:]) for h in clean]
+        else:
+            vals = [h.get(k) for h in clean]
+        m = [False] * n
+        for i in range(1, n - 1):
+            if vals[i] != vals[i - 1] and vals[i + 1] == vals[i - 1]:
+                m[i] = m[i + 1] = True
+        masks[k] = m
+    return masks
+
+
+def _dir_of(*groups) -> str:
+    """最差方向优先：只要有 worse 就是 worse。"""
+    dirs = [c["dir"] for g in groups for c in (g or [])]
+    if "worse" in dirs:
+        return "worse"
+    return "better" if "better" in dirs else "info"
+
+
 def detect_state_transitions(history: list, ref_date) -> dict:
     """在历史状态序列里找「最近一次变化」，而不是只看今天是不是红的。
 
     三层灯常亮时人会麻木；这个条只回答两件事：最近一次跃迁发生在哪天、
-    从那之后稳了多久。
+    从那之后稳了多久。只闪一期的灯不算变化（见 _noise_masks）。
     """
     clean = sorted([h for h in history if isinstance(h, dict) and h.get("date")],
                    key=lambda x: str(x["date"]))
+    n = len(clean)
     if not clean:
         return {"status": "empty", "last": None, "history_len": 0}
-    for i in range(len(clean) - 1, 0, -1):
+    masks = _noise_masks(clean)
+
+    def masked(key: str, i: int) -> bool:
+        return masks.get(key, [False] * n)[i]
+
+    for i in range(n - 1, 0, -1):
         d = diff_snapshots(clean[i - 1], clean[i])
-        if d["has_change"]:
-            try:
-                days = max(0, (ref_date - date.fromisoformat(str(clean[i]["date"]))).days)
-            except Exception:
-                days = None
-            return {"status": "latest" if i == len(clean) - 1 else "past",
-                    "last": {"date": str(clean[i]["date"]), "days_ago": days, **d},
-                    "history_len": len(clean)}
+        if not d["has_change"]:
+            continue
+        lc = [c for c in d["layer_changes"] if not masked(c["key"], i)]
+        ic = [c for c in d["item_changes"] if not masked("it:" + c["key"], i)]
+        if not lc and not ic:
+            continue                     # 这一期只有单日脉冲，不是状态变化
+        try:
+            days = max(0, (ref_date - date.fromisoformat(str(clean[i]["date"]))).days)
+        except Exception:
+            days = None
+        return {"status": "latest" if i == n - 1 else "past",
+                "last": {"date": str(clean[i]["date"]), "days_ago": days,
+                         # 含变化当天：已持续 1 个交易日 = 就是今天刚变
+                         "held": n - i,
+                         "layer_changes": lc, "item_changes": ic,
+                         "layer_jump_map": [m for m in d["layer_jump_map"]
+                                            if not masked(m["key"], i)],
+                         "dir": _dir_of(lc, ic), "has_change": True},
+                "history_len": n}
     return {"status": "stable",
             "last": {"since": str(clean[0]["date"]), "latest": str(clean[-1]["date"])},
-            "history_len": len(clean)}
+            "history_len": n}
 
 
 def decide(M: dict) -> dict:
@@ -1281,50 +1329,123 @@ layers = {k: {"level": v} for k, v in DEC["level"].items()}
 all_lv = list(DEC["level"].values())
 
 
-# ---- 5.9 状态跃迁追踪：用历史快照重建每一期的判级 ----
-# 关键在于 compute_metrics 是纯函数：把 idx/y10/mg 切到那一天、snap 换成当天快照文件，
-# 就能算出那天的三层与细项等级。所以历史是**回溯重建**的，不用从今天开始攒。
-def _hist_snap_files(limit: int = 60):
+# ---- 5.9 状态跃迁追踪：用 CSV 回溯重建每一期的判级 ----
+# compute_metrics 是纯函数：把 idx/y10/mg 切到那一天、snap 换成当天的快照，就能算出那天的三层。
+# 所以历史**不用从今天开始攒**：三层判级用到的指标里，除了「涨跌停家数」与「均线广度」，
+# 其余（指数 PE/成交额、10Y、两融）全部来自 CSV，而 CSV 覆盖 2016 至今 2600+ 个交易日。
+#
+# 为什么不在页面里现算：单期 27ms × 2657 期 ≈ 74s，每次缓存过期都要白等一分多钟。
+# 拆成「离线建归档 + 页面读归档」：build_state_hist.py（cn_hist.py）每天收盘后落盘
+# cache/state_hist.json，页面只读 JSON，再现场重算最近几天（快照可能比归档新一天）。
+HIST_JSON = D.CACHE / "state_hist.json"
+HIST_LIVE_TAIL = 5          # 尾部几天一律现场重算：吃进最新的涨跌停家数 / 均线广度
+HIST_LIVE_FALLBACK = 120    # 归档还没生成时的兜底窗口（约半年），别让页面白等 74s
+
+
+def _hist_dates() -> list:
+    """交易日轴 = CSV 交易日 ∪ 快照日期。
+
+    必须取并集：快照可能比 CSV 新一天（Actions 先写快照、CSV 次日补齐；本地也常见
+    「指数停在昨天、快照已是今天」）。只按 CSV 取会把最新一期漏掉，而那正是跃迁追踪最需要的。
+    """
+    ds = set()
     try:
-        return sorted(D.CACHE.glob("snap_*.json"))[-limit:]
+        a = idx.get("all_a")
+        if a is not None and not a.empty:
+            ds |= {d.date().isoformat() for d in a["date"]}
     except Exception:
-        return []
+        pass
+    try:
+        for f in D.CACHE.glob("snap_*.json"):
+            d = f.stem.replace("snap_", "")
+            if len(d) == 8 and d.isdigit():
+                ds.add(f"{d[:4]}-{d[4:6]}-{d[6:8]}")
+    except Exception:
+        pass
+    return sorted(ds)
+
+
+def _load_hist_artifact() -> dict:
+    """{日期: 已算好的那一期}。缺失/损坏一律当空，退化成现场重算。"""
+    try:
+        obj = json.loads(HIST_JSON.read_text(encoding="utf-8"))
+        return {e["date"]: e for e in (obj.get("entries") or []) if e.get("date")}
+    except Exception:
+        return {}
+
+
+def _snap_obj(ds: str) -> dict:
+    try:
+        return json.loads((D.CACHE / f"snap_{ds.replace('-', '')}.json")
+                          .read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def build_state_history(sig: str) -> list:
-    out = []
-    for f in _hist_snap_files():
-        d = f.stem.replace("snap_", "")
-        if len(d) != 8 or not d.isdigit():
-            continue
-        ts = pd.Timestamp(f"{d[:4]}-{d[4:6]}-{d[6:8]}")
+    dates = _hist_dates()
+    if not dates:
+        return []
+    base = _load_hist_artifact()
+    if base:
+        # 归档之后的日子一律现场重算，而不是固定只算最后 5 天：
+        # Actions 某天失败、归档落后一周时，固定窗口会在历史里留个洞，
+        # 而"上次跃迁是哪天"恰恰要靠这段连续区间。
+        _end = max(base)
+        _gap = sum(1 for d in dates if d > _end)
+        tail = dates[-min(len(dates), max(HIST_LIVE_TAIL, _gap + HIST_LIVE_TAIL)):]
+    else:
+        tail = dates[-HIST_LIVE_FALLBACK:]
+    out = [base[d] for d in dates[:-len(tail)] if d in base]
+    for ds in tail:
+        ts = pd.Timestamp(ds)
         try:
-            obj = json.loads(f.read_text(encoding="utf-8"))
             mm = compute_metrics(
                 {k: (v[v["date"] <= ts] if v is not None and not v.empty else v)
                  for k, v in idx.items()},
                 y10_df[y10_df["date"] <= ts] if y10_df is not None else None,
                 mg[mg["date"] <= ts] if mg is not None else None,
-                obj,
+                _snap_obj(ds),
             )
             dv = decide(mm["M"])
         except Exception:
             continue
-        out.append({"date": f"{d[:4]}-{d[4:6]}-{d[6:8]}",
+        out.append({"date": ds,
                     **{k: dv["level"].get(k) for k in ("leverage", "valuation", "trend")},
                     "items": dv.get("items") or {},
-                    # 存原始数值：跌停家数 / 均线广度 没有免费历史序列，只能靠这份归档
-                    # 一期一期长出来，才能算出它们的 5 日 / 20 日变化。
-                    "vals": {"dt": mm.get("dt"), "ma20": mm.get("ma20"),
-                             "ma60": mm.get("ma60"), "zt": mm.get("zt")}})
+                    # 存原始数值：跌停家数 / 均线广度 没有免费历史序列，只能一期一期归档，
+                    # 才谈得上它们的 5 日 / 20 日变化。
+                    "vals": {"zt": mm.get("zt"), "dt": mm.get("dt"),
+                             "ma20": mm.get("ma20"), "ma60": mm.get("ma60")}})
     return out
 
 
-# sig 里带版本号：函数体改了但文件 mtime 不变时，旧缓存会一直返回，
-# 新增的 vals 字段就永远出不来（踩过）。
-_HIST_SIG = "v2|" + "|".join(f"{f.name}:{f.stat().st_mtime_ns}" for f in _hist_snap_files())
+def hist_known_layers(hist: list, window: int = 60) -> list:
+    """最近 window 期里「整段都有值」的层。
+
+    趋势层只剩均线广度一项，而广度没有历史序列 —— 2016 年以来的回溯里它恒为 unknown。
+    不把这件事显式说出来，就会写出「三层状态稳定」这种不成立的结论。
+    """
+    tail = hist[-window:]
+    return [k for k in ("leverage", "valuation", "trend")
+            if tail and all(h.get(k) not in (None, "unknown") for h in tail)]
+
+
+# sig 里带版本号：函数体改了但文件 mtime 不变时，旧缓存会一直返回（踩过）。
+# 除了快照，还要带上 CSV 与归档的 mtime —— 现在历史是从它们重建的，漏一个就会出现
+# 「CSV 已更新、历史还是旧的」。
+def _hist_sig_files():
+    fs = [HIST_JSON] if HIST_JSON.exists() else []
+    fs += sorted(D.CACHE.glob("snap_*.json"))[-60:]
+    fs += [D.CACHE / f"idx_{k}.csv" for k in ("hs300", "zz1000", "all_a", "zz2000", "div")]
+    fs += [D.CACHE / "cn10y.csv", D.CACHE / "margin.csv"]
+    return [f for f in fs if f.exists()]
+
+
+_HIST_SIG = "v3|" + "|".join(f"{f.name}:{f.stat().st_mtime_ns}" for f in _hist_sig_files())
 STATE_HIST = build_state_history(_HIST_SIG)
+HIST_KNOWN = hist_known_layers(STATE_HIST)
 TRANS = detect_state_transitions(STATE_HIST, datetime.now(CN_TZ).date())
 
 # ---- 5.95 每个判定项的 5 日 / 20 日变化 ----
@@ -1682,28 +1803,41 @@ if TRANS["status"] in ("latest", "past"):
     _i_txt = "、".join(c["txt"] for c in _ls["item_changes"][:4])
     _body = (_l_txt + (f"（细项：{_i_txt}）" if _i_txt else "")) if _l_txt else f"细项变动：{_i_txt}"
     _days = (f"{_ls['days_ago']} 天前" if _ls["days_ago"] is not None else _ls["date"])
+    _held = _ls.get("held")
+    _held_txt = f'已持续 {_held} 个交易日 · ' if _held else ""
     if TRANS["status"] == "latest":
         st.markdown(
             f'<div class="trans-bar jump" style="--tr-color:{_tr_col};">'
             f'<div><span class="trans-tag {_tag_cls}">⚡ 最新一期状态跃迁</span><b>{_body}</b></div>'
-            f'<span class="trans-meta">{_ls["date"]}（{_days}）· 较上期快照 · '
-            f'已归档 {TRANS["history_len"]} 期</span></div>',
+            f'<span class="trans-meta">{_ls["date"]}（{_days}）· {_held_txt}'
+            f'历史 {TRANS["history_len"]} 期</span></div>',
             unsafe_allow_html=True,
         )
     else:
         st.markdown(
             f'<div class="trans-bar" style="--tr-color:#64748b;">'
             f'<div><span class="trans-tag">状态跃迁追踪</span>上次变化：<b>{_days}</b>'
-            f'（{_ls["date"]} · {_body}）｜ 此后各期三层无新跃迁</div>'
-            f'<span class="trans-meta">已归档 {TRANS["history_len"]} 期</span></div>',
+            f'（{_ls["date"]} · {_body}）｜ 此后各期无新跃迁</div>'
+            f'<span class="trans-meta">{_held_txt}历史 {TRANS["history_len"]} 期</span></div>',
             unsafe_allow_html=True,
         )
 elif TRANS["status"] == "stable":
     _ls = TRANS["last"]
+    # 回溯出来的历史里趋势层是 unknown（均线广度没有历史序列），
+    # 这时说「三层状态稳定」是假话，必须点明只有哪两层在比对。
+    if len(HIST_KNOWN) == 3:
+        _stable_txt = "三层状态保持稳定"
+        _stable_sub = "（按既定策略执行）"
+    else:
+        _miss = "、".join(LAYER_META[k]["cn"] for k in
+                         ("leverage", "valuation", "trend") if k not in HIST_KNOWN)
+        _stable_txt = f'{"、".join(LAYER_META[k]["cn"] for k in HIST_KNOWN) or "各层"}保持稳定'
+        _stable_sub = (f'（{_miss}层缺历史序列，回溯期为 unknown：'
+                       f'趋势层只剩均线广度，涨跌停家数同理）')
     st.markdown(
         f'<div class="trans-bar" style="--tr-color:#3b82f6;">'
         f'<div><span class="trans-tag">状态跃迁追踪</span>'
-        f'近 {TRANS["history_len"]} 期三层状态保持稳定，无级别跃迁（按既定策略执行）</div>'
+        f'近 {TRANS["history_len"]} 期{_stable_txt}，无持续跃迁{_stable_sub}</div>'
         f'<span class="trans-meta">{_ls["since"]} ~ {_ls["latest"]}</span></div>',
         unsafe_allow_html=True,
     )
@@ -1711,8 +1845,8 @@ else:
     st.markdown(
         '<div class="trans-bar" style="--tr-color:#475569;">'
         '<div><span class="trans-tag">状态跃迁追踪</span>'
-        '已启用 · 至少需要两期快照才能比对，等下一个交易日 Actions 写入后开始追踪</div>'
-        '<span class="trans-meta">0 期归档</span></div>',
+        '已启用 · 至少需要两期数据才能比对，等下一个交易日 Actions 写入后开始追踪</div>'
+        '<span class="trans-meta">0 期</span></div>',
         unsafe_allow_html=True,
     )
 

@@ -40,6 +40,14 @@ jobs:
       - name: Build snapshot
         run: python refresh_snapshot.py
 
+      # 历史判级归档：用 CSV 回溯 2016 至今的判级，落盘 cache/state_hist.json。
+      # 约 74s（2657 期 × 27ms），放在这里而不是页面里，是因为页面每次缓存过期都要白等。
+      # 非致命：失败时页面会退回现场重算最近 120 期（慢 3s，不会白屏），
+      # 所以用 continue-on-error 而不是让整条工作流变红、连当天快照都不提交。
+      - name: Rebuild state history
+        continue-on-error: true
+        run: python cn_hist.py
+
       - name: Commit snapshot
         run: |
           set -e
