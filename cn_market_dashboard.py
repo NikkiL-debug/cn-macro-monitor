@@ -418,6 +418,23 @@ def _pct_s(v, nd: int = 0) -> str:
     return "—" if v is None else f"{v:.{nd}f} 分位"
 
 
+def style_state(style20, micro20) -> str | None:
+    """把「大小盘 / 微盘相对强度」翻译成该重哪个结构。
+
+    A 股的结构其实只有三种有意义的状态：大盘占优、小盘占优、无一致方向。
+    只在小盘与微盘**同向**时才敢下结论——一个 −6%、一个 +2% 是风格轮动进行中，
+    这时说「减配小盘」等于追已经发生的事。任一侧缺失时退回无结论。
+    """
+    vals = [v for v in (style20, micro20) if v is not None]
+    if not vals:
+        return None
+    if all(v < 0 for v in vals):
+        return "large"
+    if all(v > 0 for v in vals):
+        return "small"
+    return "mixed"
+
+
 def decide(M: dict) -> dict:
     """把指标翻译成「三层级别 + 一条可执行动作」。纯函数，不读任何全局状态。
 
@@ -657,12 +674,39 @@ def decide(M: dict) -> dict:
         chips = [("可加仓", "green"), ("持股待涨", "green"), ("融资克制", "amber")]
 
     else:
-        # ---- 12. 结构分化 ----
+        # ---- 12. 结构分化：直接说「重哪个结构」，不留行话 ----
+        # 旧版这里写「重结构轻指数」，等于把翻译工作丢给读者。现在按大小盘/微盘的
+        # 20 日相对强度给出具体方向，并说明它是「少亏」还是「进攻」。
         color = "#3b82f6"
         trig.append("mixed")
-        title = "结构分化 → 维持中性仓位，重结构轻指数，别用杠杆赌方向"
-        detail = "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最紧迫的那条线。"
-        chips = [("中性仓位", "amber"), ("重结构", "green"), ("轻指数", "amber")]
+        _s, _m = M.get("style20"), M.get("micro20")
+        _st = style_state(_s, _m)
+        trig.append(f"mixed_{_st or 'none'}")
+        _s_txt = fmt(_s, "%", 1, True)
+        _m_txt = fmt(_m, "%", 1, True)
+        if _st == "large":
+            title = "结构分化 → 减配小盘/微盘，大盘权重相对占优，仓位不动"
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}——资金在向大盘权重集中。"
+                      f"但 MA60 广度只有 {fmt(ma60, '%', 1)}——这是防御性抱团，不是普涨行情；"
+                      "A 股这个位置通常由红利/银行承接（本页没直接测红利强弱，属经验推断）。"
+                      "所以减配小盘是「少亏」，不是「找进攻方向」。")
+            chips = [("减配小盘/微盘", "amber"), ("大盘权重占优", "green"), ("仓位不动", "green")]
+        elif _st == "small":
+            title = "结构分化 → 小盘/微盘占优，但别在拥挤处加仓"
+            detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}——资金在小盘里。"
+                      f"但 MA60 广度只有 {fmt(ma60, '%', 1)}，扩散度有限——"
+                      "小盘占优却不普涨，说明是存量资金在窄赛道里挤，别在已经涨上去的位置加仓。")
+            chips = [("小盘占优", "green"), ("防拥挤", "amber"), ("仓位不动", "green")]
+        elif _st == "mixed":
+            title = "结构分化 → 大小盘无一致方向，别押单一风格，仓位不动"
+            detail = (f"小盘 {_s_txt}、微盘 {_m_txt}，方向不一致——风格轮动正在进行中，"
+                      "这时候押单一风格等于猜轮动节奏。等两者同向再调结构。")
+            chips = [("中性仓位", "amber"), ("不押单一风格", "amber"), ("等方向一致", "amber")]
+        else:
+            title = "结构分化 → 维持中性仓位，重结构轻指数，别用杠杆赌方向"
+            detail = ("大小盘/微盘相对强度数据缺失，无法判断该重哪个结构；"
+                      "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最紧迫的那条线。")
+            chips = [("中性仓位", "amber"), ("重结构", "green"), ("轻指数", "amber")]
 
     # ---- 黄灯不触发强制动作，但必须被看见 ----
     if level["leverage"] == "yellow":

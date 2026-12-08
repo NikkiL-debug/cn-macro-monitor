@@ -24,7 +24,7 @@ import pandas as pd
 SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
-              "pct_rank", "fmt", "_pct_s", "decide",
+              "pct_rank", "fmt", "_pct_s", "decide", "style_state",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
@@ -347,7 +347,42 @@ check("小盘便宜 -> 估值层仍绿", r["level"]["valuation"], "green")
 
 print()
 print("=" * 64)
-print("[16] decide()：任意 None 组合都不许抛异常")
+print("[16] 结构分化分支：必须说清「重哪个结构」，不留行话")
+print("=" * 64)
+ss = ns["style_state"]
+check("小盘 -6.5 / 微盘 -7.9 -> 大盘占优", ss(-6.5, -7.9), "large")
+check("小盘 +2 / 微盘 +3 -> 小盘占优", ss(2.0, 3.0), "small")
+check("小盘 -6 / 微盘 +3 -> 方向不一致", ss(-6.0, 3.0), "mixed")
+check("只有一侧为负 -> 不硬下结论", ss(-6.0, None), "large")
+check("两侧都缺 -> 无结论", ss(None, None), None)
+check("0 值不当作负（0 是持平）", ss(0.0, -7.9), "mixed")
+
+r = decide(mk(style20=-6.56, micro20=-7.90))
+check("小盘/微盘双弱 -> 走 mixed_large", "mixed_large" in r["triggers"], True)
+check_true("标题点名「减配小盘」", "减配小盘" in r["title"])
+check("标题不再只说「重结构轻指数」", "重结构轻指数" in r["title"], False)
+check_true("chips 里有具体方向", any("大盘权重" in c[0] for c in r["chips"]))
+
+# 注意：style20/micro20 双强时三层会全绿 -> 走 all_green；所以要把 MA60 压低，
+# 让趋势层停在黄灯，才能真正落到「结构分化」分支里。
+r = decide(mk(style20=3.0, micro20=4.0, ma60=48.0))
+check("小盘/微盘双强 -> 走 mixed_small", "mixed_small" in r["triggers"], True)
+check_true("标题提示「小盘/微盘占优」", "小盘/微盘占优" in r["title"])
+check_true("同时提示防拥挤", "拥挤" in r["title"] + r["detail"])
+
+r = decide(mk(style20=-6.0, micro20=3.0, ma60=48.0))
+check("方向不一致 -> 走 mixed_mixed", "mixed_mixed" in r["triggers"], True)
+check_true("标题说「别押单一风格」", "别押单一风格" in r["title"])
+
+# 两侧都缺时 trend 层有 2 项 unknown -> 会走 data_gap 而不是「结构分化」。
+# 这才是对的：没有大小盘数据就不该硬给结构建议。
+r = decide(mk(style20=None, micro20=None))
+check("大小盘/微盘双缺 -> 判数据不足，不给结构建议", "data_gap" in r["triggers"], True)
+check("双缺 -> 不出现 mixed_* 分支", any(t.startswith("mixed") for t in r["triggers"]), False)
+
+print()
+print("=" * 64)
+print("[17] decide()：任意 None 组合都不许抛异常")
 print("=" * 64)
 keys = [k for k in BASE]
 errs = []
@@ -364,7 +399,7 @@ check("单/双指标置 None 的 67 种组合全部不抛异常", errs[:3], [])
 
 print()
 print("=" * 64)
-print("[17] 分级方向自洽（文档级断言）")
+print("[18] 分级方向自洽（文档级断言）")
 print("=" * 64)
 check("LAYER_META 三层齐全", set(ns["LAYER_META"].keys()), {"leverage", "valuation", "trend"})
 check("每层四态齐全",
