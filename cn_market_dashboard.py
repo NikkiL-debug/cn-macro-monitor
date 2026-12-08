@@ -521,7 +521,7 @@ def fmt_dir(val, unit: str = "", digits: int = 0, high_is_bad: bool = False,
     return f'<span class="{cls}">{arrow}{val:+.{digits}f}{unit}</span>'
 
 
-def join_deltas(d5: str, d20: str, lbl5: str = "Δ5d", lbl20: str = "Δ20d") -> str:
+def join_deltas(d5: str, d20: str, lbl5: str = "较 5 日前", lbl20: str = "较 20 日前") -> str:
     parts = []
     if d5:
         parts.append(f'<span class="lb">{lbl5}</span> {d5}')
@@ -591,7 +591,7 @@ def build_deltas(idx: dict, mg, M: dict) -> dict:
     if _as is not None and len(_as) > 21:
         # 成交额是双向指标：过热才判级，但「掉到地量」同样糟糕，套单向色会标绿
         _put("amt_ratio", delta_n(_as, 5), delta_n(_as, 20), "x", 2, high_is_bad=True, neutral=True)
-    # 跌停家数没有免费历史序列（东财涨停池只给当日），只能靠快照归档积累 —— 见 _hist_val_delta
+    # 跌停家数刻意不给变化量：它是「当日极值型」计数，点对点差分的噪声远大于信息。
 
     # --- 估值层 ---
     _h = M.get("erp_h") or {}
@@ -1311,16 +1311,15 @@ TRANS = detect_state_transitions(STATE_HIST, datetime.now(CN_TZ).date())
 
 # ---- 5.95 每个判定项的 5 日 / 20 日变化 ----
 # 有免费历史序列的（两融/ERP/成交额/风格）直接从序列算；
-# 跌停家数与均线广度只有当日快照，靠 STATE_HIST 归档一期期长出来，不足时不显示。
+# 均线广度只有当日快照，靠 STATE_HIST 归档一期期长出来，不足时不显示。
+# 跌停家数不显示变化量：它本身是「当日极值型」计数（一天从 4 家跳到 70 家很常见），
+# 点对点差分的噪声远大于信息，加了只会让人误以为趋势在恶化/好转。
 DELTAS = build_deltas(idx, mg, _M)
-for _fld, _key, _unit, _dig, _hib in (("dt", "dt", " 家", 0, True),
-                                      ("ma60", "ma20_60", "pp", 1, False)):
-    _v5 = _hist_val_delta(STATE_HIST, _fld, 5)
-    _v20 = _hist_val_delta(STATE_HIST, _fld, 20)
-    if _v5 is not None or _v20 is not None:
-        _e = 10 ** -_dig / 2
-        DELTAS[_key] = {"d5": fmt_dir(_v5, _unit, _dig, _hib, _e),
-                        "d20": fmt_dir(_v20, _unit, _dig, _hib, _e)}
+_v5 = _hist_val_delta(STATE_HIST, "ma60", 5)
+_v20 = _hist_val_delta(STATE_HIST, "ma60", 20)
+if _v5 is not None or _v20 is not None:
+    DELTAS["ma20_60"] = {"d5": fmt_dir(_v5, "pp", 1, False, 0.05),
+                         "d20": fmt_dir(_v20, "pp", 1, False, 0.05)}
 
 # =========================================================
 # 5b. 实时行情条
@@ -1777,22 +1776,24 @@ def render_layer(key: str) -> str:
                     f'<span class="tip-b"><b>{tip[0]}</b><br><span class="k">{tip[1]}</span></span></span>'
                     if tip else "")
         # 5 日 / 20 日变化：一律收盘口径，且**数据缺失时不显示**——
-        # 否则会出现「两融余额占比 数据缺失，但 Δ5d ↑+0.05pp」这种自相矛盾。
+        # 否则会出现「两融余额占比 数据缺失，但变化量 ↑+0.05pp」这种自相矛盾。
+        # 标签写「较 N 日前」而不是「Δ5d」：后者容易被读成「相较 5 日均线」，
+        # 实际是**点对点差分**（第 N 个交易日前的值 → 今天），跟均线无关。
         _dd = DELTAS.get(_k) or {}
         _dline = ""
         if ilv != "unknown" and (_dd.get("d5") or _dd.get("d20")):
-            _l5, _l20 = ("较前 5 日", "较 20 日前") if _k == "rz5d" else ("Δ5d", "Δ20d")
-            _dtxt = join_deltas(_dd.get("d5", ""), _dd.get("d20", ""), _l5, _l20)
+            _dtxt = join_deltas(_dd.get("d5", ""), _dd.get("d20", ""),
+                                "较 5 日前", "较 20 日前")
             if _dtxt:
                 _dline = f'<div class="li-delta">{_dtxt}</div>'
-        # 跌停家数 / 均线广度没有免费历史序列，只能靠每日快照归档一期期长出来。
-        # 归档不足时明说「还差几期」，而不是让这两行莫名其妙地空着。
-        elif ilv != "unknown" and _k in ("dt", "ma20_60"):
-            _have = len([h for h in STATE_HIST if (h.get("vals") or {}).get(
-                "dt" if _k == "dt" else "ma60") is not None])
-            _need = 6 - _have          # 6 期才够算 Δ5d（21 期才够 Δ20d）
+        # 均线广度没有免费历史序列，只能靠每日快照归档一期期长出来。
+        # 归档不足时明说「还差几期」，而不是让这行莫名其妙地空着。
+        elif ilv != "unknown" and _k == "ma20_60":
+            _have = len([h for h in STATE_HIST
+                         if (h.get("vals") or {}).get("ma60") is not None])
+            _need = 6 - _have          # 6 期才够算 5 日变化（21 期才够 20 日）
             if _need > 0:
-                note = note + f' · <span class="lb">Δ 需 {_need} 期归档</span>'
+                note = note + f' · <span class="lb">变化量需 {_need} 期归档</span>'
         rows += (f'<div class="li"><div class="li-top">'
                  f'<span class="li-name"><span class="led led-{ilv}"></span>{name}{tip_html}</span>'
                  f'<span class="li-val">{val}</span></div>'
