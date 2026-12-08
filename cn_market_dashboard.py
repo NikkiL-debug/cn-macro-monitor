@@ -284,6 +284,22 @@ details.more > summary::-webkit-details-marker { display:none; }
     padding:5px 10px; margin:-4px 0 9px 0;
 }
 .lag-note b { color:#cbd5e1; }
+
+/* 实时行情条：只做展示，不参与判级 */
+.rt-bar {
+    display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+    padding:6px 12px; margin-bottom:9px;
+    background:rgba(16,185,129,.055);
+    border:1px solid rgba(16,185,129,.28); border-left:3px solid #10b981;
+    border-radius:8px; font-size:.76rem; color:#cbd5e1;
+}
+.rt-tag { font-size:.60rem; font-weight:800; letter-spacing:.06em; padding:2px 6px;
+    border-radius:4px; background:rgba(16,185,129,.20); color:#6ee7b7; }
+.rt-item { display:flex; align-items:baseline; gap:5px; white-space:nowrap; }
+.rt-item b { font-family:ui-monospace,Consolas,monospace; font-weight:700; color:#f8fafc; }
+.rt-item span { font-family:ui-monospace,Consolas,monospace; font-size:.72rem; }
+.rt-meta { margin-left:auto; font-size:.68rem; color:#94a3b8; white-space:nowrap; }
+.rt-meta b { color:#cbd5e1; font-family:ui-monospace,Consolas,monospace; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -953,6 +969,123 @@ all_lv = list(DEC["level"].values())
 
 
 # =========================================================
+# 5b. 实时行情条
+#     刻意只做「展示」，绝不参与 decide() 判级。
+#     理由：判级依赖的是收盘口径的分位与阈值，若让盘中价格进去，一根阳线就能把
+#     三层刷绿、一根阴线就能刷红，看板会从「状态机」退化成「分时图」。
+# =========================================================
+RT_CODES = {
+    "hs300": "s_sh000300", "zz500": "s_sh000905", "zz1000": "s_sh000852",
+    "all_a": "s_sh000985", "div": "s_sh000922",
+}
+RT_NAMES = {"hs300": "沪深300", "zz500": "中证500", "zz1000": "中证1000",
+            "all_a": "中证全指", "div": "中证红利"}
+
+
+def parse_tencent_quote(text: str) -> dict:
+    """解析腾讯 `v_s_sh000300="1~名称~代码~现价~涨跌额~涨跌幅~成交量~成交额~..."`。
+
+    只用这一个源是因为实测它是唯一**一次请求就能覆盖**沪深300/中证500/中证1000/
+    中证全指/中证红利 的免费接口（新浪对 000985、000922 返回全 0；东财 push2 可用但
+    中证2000 返回 null）。字段按 ~ 分割：1=名称 3=现价 4=涨跌额 5=涨跌幅 7=成交额(万元)。
+    """
+    out = {}
+    for line in text.split(";"):
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        key = line.split("=")[0].replace("v_", "").strip()
+        raw = line.split('="', 1)[-1].rstrip('"')
+        f = raw.split("~")
+        if len(f) < 8 or not f[3]:
+            continue
+        try:
+            out[key] = {
+                "name": f[1], "last": float(f[3]), "chg": float(f[4]),
+                "pct": float(f[5]), "amount_yi": float(f[7]) / 1e4,
+            }
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+@st.cache_data(ttl=25, show_spinner=False)
+def fetch_rt_quotes() -> dict:
+    """拉一次实时报价。失败返回空 dict，绝不抛异常。"""
+    try:
+        import requests as _rq
+        r = _rq.get("https://qt.gtimg.cn/q=" + ",".join(RT_CODES.values()),
+                    headers={"User-Agent": "Mozilla/5.0",
+                             "Referer": "https://finance.qq.com"}, timeout=8)
+        if r.status_code == 200:
+            return parse_tencent_quote(r.content.decode("gbk", errors="ignore"))
+    except Exception:
+        pass
+    return {}
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_rt_limits() -> dict | None:
+    """当日涨跌停家数。TTL 给到 120s 而不是 60s：东财 push2ex 会间歇性抽风，
+    页面开着时每 60s 打两次请求，一天下来几百次，没必要——涨停家数一分钟内变化不大。
+    """
+    try:
+        lp = D.fetch_limit_pools(back=1)
+        if lp:
+            return {"date": lp.get("date"), "zt": lp.get("zt"), "dt": lp.get("dt")}
+    except Exception:
+        pass
+    return None
+
+
+def in_session(now: datetime) -> bool:
+    """A 股连续竞价时段：9:30–11:30、13:00–15:00（工作日）。"""
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 100 + now.minute
+    return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
+
+
+@st.fragment(run_every=60)
+def render_realtime() -> None:
+    """每 60s 只重跑这一小块，不动整页。非交易时段直接不渲染。"""
+    now = datetime.now(CN_TZ)
+    if not in_session(now):
+        return
+    q = fetch_rt_quotes()
+    if not q:
+        return
+    # 数据驱动地确认「今天真的是交易日」：涨停池给的日期不是今天，就说明休市。
+    # 只靠 weekday 判断会在法定节假日误报（那天腾讯返回的是上一交易日的收盘）。
+    lp = fetch_rt_limits()
+    if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
+        return
+
+    items = ""
+    for k in ("hs300", "zz500", "zz1000", "all_a", "div"):
+        v = q.get(RT_CODES[k])
+        if not v:
+            continue
+        cls = "up" if v["pct"] > 0 else ("down" if v["pct"] < 0 else "")
+        items += (f'<span class="rt-item">{RT_NAMES[k]}'
+                  f'<b>{v["last"]:,.2f}</b>'
+                  f'<span class="{cls}">{v["pct"]:+.2f}%</span></span>')
+
+    meta = []
+    if q.get(RT_CODES["all_a"]):
+        meta.append(f'全A成交额 <b>{q[RT_CODES["all_a"]]["amount_yi"]:,.0f} 亿</b>')
+    if lp and lp.get("zt") is not None:
+        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>')
+    meta.append(now.strftime("%H:%M:%S"))
+
+    st.markdown(
+        f'<div class="rt-bar"><span class="rt-tag">实时</span>{items}'
+        f'<span class="rt-meta">{" · ".join(meta)} ｜ 仅展示，判级仍用收盘口径</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
+# =========================================================
 # 6. 顶栏 + 新鲜度
 # =========================================================
 now_cn = datetime.now(CN_TZ)
@@ -1069,6 +1202,8 @@ st.markdown(
     f'</div></div>',
     unsafe_allow_html=True,
 )
+
+render_realtime()
 
 # --- 数据新鲜度：按「应到快照的工作日」判断，不再用固定的 30 小时 ---
 if _stale:

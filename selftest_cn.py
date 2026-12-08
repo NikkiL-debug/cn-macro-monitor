@@ -25,6 +25,7 @@ SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
+              "parse_tencent_quote", "in_session",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX"}
@@ -408,6 +409,32 @@ check_true("红利缺失 -> 坦白说无法判断", "无法判断" in r["detail"
 r = decide(mk(style20=None, micro20=None))
 check("大小盘/微盘双缺 -> 判数据不足，不给结构建议", "data_gap" in r["triggers"], True)
 check("双缺 -> 不出现 mixed_* 分支", any(t.startswith("mixed") for t in r["triggers"]), False)
+
+print()
+print("=" * 64)
+print("[16c] 实时行情：解析与交易时段判断")
+print("=" * 64)
+pq = ns["parse_tencent_quote"]
+_raw = ('v_s_sh000300="1~沪深300~000300~4013.84~19.73~0.49~174472626~39734868~~509606.38~ZS~";'
+        'v_s_sh000985="1~中证全指~000985~4995.25~92.10~1.88~992650030~148893260~~930987.02~ZS~";'
+        'v_s_sh000922="";'
+        'v_s_sh000852="1~中证1000~000852~6175.06~194.81~3.26~2089775~30777892~~0~ZS~";')
+_q = pq(_raw)
+check("解析出 3 条（空串跳过）", len(_q), 3)
+check("现价", _q["s_sh000300"]["last"], 4013.84)
+check("涨跌幅", _q["s_sh000300"]["pct"], 0.49)
+check("成交额 万元->亿元", round(_q["s_sh000985"]["amount_yi"]), 14889)
+check("中证1000 成交额量级正确", round(_q["s_sh000852"]["amount_yi"]), 3078)
+check("空字符串不产生条目", "s_sh000922" in _q, False)
+check("脏输入不抛异常", pq("garbage;;v_x=;"), {})
+check("缺字段不抛异常", pq('v_s_a="1~A~000000"'), {})
+
+IS = ns["in_session"]
+for hh, mm, want in ((9, 29, False), (9, 30, True), (11, 30, True), (11, 31, False),
+                     (12, 0, False), (13, 0, True), (15, 0, True), (15, 1, False), (20, 0, False)):
+    check(f"{hh:02d}:{mm:02d} 是否交易时段", IS(datetime(2026, 12, 8, hh, mm)), want)
+check("周六不算交易时段", IS(datetime(2026, 12, 5, 10, 0)), False)
+check("周日不算交易时段", IS(datetime(2026, 12, 6, 10, 0)), False)
 
 print()
 print("=" * 64)
