@@ -1663,11 +1663,21 @@ st.markdown(
 # 11. 图表
 # =========================================================
 # 四张图共用同一个 X 轴区间，才能横向对照（成交额高峰 / 两融陡升 / ERP 低点是否同时出现）。
-# 起点取 2019-01：覆盖 2019-2021 牛、2022 熊、2024-01 微盘流动性踩踏、2024-09 政策转向，
-# 正好一轮完整周期；再往前（2015-2018）是场外配资与熔断后遗症，制度环境和现在不同，
-# 放进来看会把 y 轴压扁，也会让两融 3.20% 那条线显得像"随时会到"。
-# 注意：**分位线与阈值仍按 2016 起全历史算**（与卡片上的分位口径一致），这里只截显示区间。
-PLOT_START = date(2019, 1, 1)
+# 区间由顶部分段控件统一控制。换算用**交易日个数**而不是自然日：
+# 按自然日算"近一月"遇到春节/国庆会被截成两三个交易日，区间就失真了。
+# 注意：**分位线与阈值仍按 2016 起全历史算**，这里只截显示区间——
+# 否则窗口一变，ERP 的 20 分位线会从 3.71% 悄悄漂走，和卡片上的"全历史分位"口径打架。
+RANGE_OPTS = {"近一周": 5, "近一月": 21, "近三月": 63, "近半年": 126, "近一年": 250}
+_pick = st.segmented_control("时间区间（同步四张图）", list(RANGE_OPTS),
+                             default="近半年") or "近半年"
+
+_td = (pd.DatetimeIndex(sorted(set(idx["hs300"]["date"])))
+       if idx.get("hs300") is not None and not idx["hs300"].empty else None)
+if _td is None or len(_td) == 0:
+    _x_lo = _x_hi = None
+else:
+    _x_hi = _td.max()
+    _x_lo = _td[max(0, len(_td) - RANGE_OPTS[_pick])]
 
 _COMMON = dict(
     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -1677,200 +1687,153 @@ _COMMON = dict(
 )
 _GRID = dict(gridcolor="rgba(148,163,184,.10)", zeroline=False)
 _LAYOUT = dict(**_COMMON, height=290, xaxis=_GRID, yaxis=_GRID)
-# 滚轮缩放 + 双击还原（plotly 默认双击就是 reset）。工具栏仍然隐藏，避免四张图各挂一排按钮。
-# 代价：光标停在图上时滚轮会缩放图表而不是滚动页面——这是开启 scrollZoom 的必然副作用，
-# 所以图上方给了一行提示，且双击即可还原到 PLOT_START 起的固定区间。
-_CFG = {"displayModeBar": False, "scrollZoom": True, "doubleClick": "reset"}
+_CFG = {"displayModeBar": False}
 
 
 def _clip(sr):
-    """只截显示区间。分位线/阈值必须用**全序列**算，否则窗口一变，参照线就悄悄漂移。"""
-    if sr is None or len(sr) == 0:
+    """只截显示区间。分位线/阈值必须用**全序列**算，否则窗口一变参照线就漂移。"""
+    if sr is None or len(sr) == 0 or _x_lo is None:
         return sr
-    return sr[sr.index >= pd.Timestamp(PLOT_START)]
-
-
-# 四张图的 x 轴上界必须完全一致，否则"同一段时间"在视觉上会错位
-_x_ends = []
-for _sr in (amt_series, (erp_h or {}).get("series"), (mg_v or {}).get("series_ratio")):
-    if _sr is not None and len(_sr):
-        _x_ends.append(pd.Timestamp(_sr.index.max()))
-for _k in ("hs300", "zz1000", "zz2000"):
-    if idx.get(_k) is not None and not idx[_k].empty:
-        _x_ends.append(pd.Timestamp(idx[_k]["date"].max()))
-_x_hi = max(_x_ends) if _x_ends else None
+    return sr[sr.index >= _x_lo]
 
 
 def _fix_axis(fig):
-    if _x_hi is not None:
-        fig.update_xaxes(range=[pd.Timestamp(PLOT_START), _x_hi])
+    if _x_lo is not None and _x_hi is not None:
+        fig.update_xaxes(range=[_x_lo, _x_hi])
     return fig
 
 
-st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
-st.caption(f"四张图共用 {PLOT_START:%Y-%m} 起的 X 轴，按 ①→④ 顺序读。"
-           "**滚轮缩放、拖动平移、双击还原**；四张图 X 轴联动，缩哪一张其余三张一起缩。")
+if _x_lo is not None:
+    st.caption(f"当前区间 **{_pick}**（{_x_lo:%Y-%m-%d} ~ {_x_hi:%Y-%m-%d}，"
+               f"{RANGE_OPTS[_pick]} 个交易日）· 按 ①→④ 顺序读")
 
-# ---------------------------------------------------------
-# 四张图合并成**一个** figure。
-# 原因：plotly 的缩放联动靠 xaxis.matches，而 matches 只在同一个 figure 内生效——
-# 4 个独立的 st.plotly_chart 是 4 个独立实例，滚轮只能缩自己那张，做不到"同时缩放"。
-# 布局：①② 一行、③④ 一行、PE 通栏一行（PE 是 ERP 的分解项，不是第 5 个指标）。
-# dragmode="pan"：默认是 box-zoom，滚轮放大后再拖动会又框选一次，看起来像"拖不动"。
-# ---------------------------------------------------------
-fig = make_subplots(
-    rows=3, cols=2,
-    specs=[[{}, {}], [{}, {}], [{"colspan": 2}, None]],
-    shared_xaxes=True, vertical_spacing=0.11, horizontal_spacing=0.06,
-    row_heights=[0.36, 0.36, 0.28],
-    subplot_titles=("① 全A成交额强度（中证全指 ÷ 20 日均值）",
-                    "② 大小盘 / 微盘走势（起点归一 100）",
-                    "③ 融资余额 ÷ 流通市值",
-                    f"④ 沪深300 ERP（10Y 国债 {y10_shown:.2f}%）" if y10_shown is not None
-                    else "④ 沪深300 ERP",
-                    "沪深300 PE（ERP 的分解项：ERP 高是 PE 低给的，还是利率低给的"),
-)
+st.markdown('<div style="height:2px"></div>', unsafe_allow_html=True)
+c1, c2 = st.columns(2)
 
-# ---- ① 成交额强度：先确认「有没有钱」 ----
-if amt_series is not None and not amt_series.empty:
-    _a = _clip(amt_series)
-    fig.add_trace(go.Scatter(x=_a.index, y=_a.values, mode="lines", name="成交额/20日均值",
-                             line=dict(color="#a78bfa", width=1.4), showlegend=False),
-                  row=1, col=1)
-    fig.add_hline(y=TH["amt_ratio"]["crit"], line=dict(color="#ef4444", width=1, dash="dash"),
-                  row=1, col=1)
-    fig.add_hline(y=TH["amt_dry"]["crit"], line=dict(color="#10b981", width=1, dash="dot"),
-                  row=1, col=1)
-else:
-    fig.add_annotation(text="全A成交额缺失", x=0.5, y=0.5, xref="x domain", yref="y domain",
-                       showarrow=False, row=1, col=1)
+# ---- 1. 成交额强度：先确认「有没有钱」 ----
+with c1:
+    if amt_series is not None and not amt_series.empty:
+        _a = _clip(amt_series)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=_a.index, y=_a.values, mode="lines", name="成交额/20日均值",
+                                 line=dict(color="#a78bfa", width=1.4)))
+        fig.add_hline(y=TH["amt_ratio"]["crit"], line=dict(color="#ef4444", width=1, dash="dash"))
+        fig.add_hline(y=TH["amt_dry"]["crit"], line=dict(color="#10b981", width=1, dash="dot"))
+        fig.update_layout(title=dict(text="① 全A成交额强度（中证全指 ÷ 20 日均值）",
+                                     font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
+        fig.update_yaxes(ticksuffix="x")
+        st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
+        _amt_head = (f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}，成交额 {amt_yi:,.0f} 亿）。"
+                     if amt_yi is not None
+                     else f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}）。")
+        st.caption(_amt_head
+                   + f"**看什么**：红虚线 {TH['amt_ratio']['crit']:.2f}x 以上是情绪高潮、"
+                   f"绿点线 {TH['amt_dry']['crit']:.2f}x 以下是地量，中间全是存量博弈——"
+                   "没有增量资金，指数级别的行情推不动。用全 A 而不是沪深300："
+                   "国家队护盘扫 ETF 会把沪深300 顶到 2x，那是见底不是过热。")
+    else:
+        st.info("全A成交额数据不足（中证全指行情缺失）。")
 
-# ---- ② 风格走势：再看「钱去哪了」 ----
-if idx.get("hs300") is not None and idx.get("zz1000") is not None:
-    _h = idx["hs300"].set_index("date")["close"].astype(float)
-    _z = idx["zz1000"].set_index("date")["close"].astype(float)
-    _cols = {"hs300": _h, "zz1000": _z}
-    if idx.get("zz2000") is not None:
-        _cols["zz2000"] = idx["zz2000"].set_index("date")["close"].astype(float)
-    _j = pd.concat(_cols, axis=1, sort=True).dropna()
-    _j = _j[_j.index >= pd.Timestamp(PLOT_START)]
-    if not _j.empty:
-        _norm = _j / _j.iloc[0] * 100
-        fig.add_trace(go.Scatter(x=_norm.index, y=_norm["hs300"], name="沪深300",
-                                 line=dict(color="#60a5fa", width=1.5)), row=1, col=2)
-        fig.add_trace(go.Scatter(x=_norm.index, y=_norm["zz1000"], name="中证1000",
-                                 line=dict(color="#f59e0b", width=1.5)), row=1, col=2)
-        if "zz2000" in _norm.columns:
-            fig.add_trace(go.Scatter(x=_norm.index, y=_norm["zz2000"], name="中证2000（微盘）",
-                                     line=dict(color="#a78bfa", width=1.2, dash="dot")),
-                          row=1, col=2)
-else:
-    fig.add_annotation(text="大小盘指数缺失", x=0.5, y=0.5, xref="x domain", yref="y domain",
-                       showarrow=False, row=1, col=2)
+# ---- 2. 风格走势：再看「钱去哪了」 ----
+with c2:
+    if idx.get("hs300") is not None and idx.get("zz1000") is not None:
+        _h = idx["hs300"].set_index("date")["close"].astype(float)
+        _z = idx["zz1000"].set_index("date")["close"].astype(float)
+        _cols = {"hs300": _h, "zz1000": _z}
+        if idx.get("zz2000") is not None:
+            _cols["zz2000"] = idx["zz2000"].set_index("date")["close"].astype(float)
+        _j = pd.concat(_cols, axis=1, sort=True).dropna()
+        _j = _clip(_j)
+        if _j is not None and not _j.empty:
+            _norm = _j / _j.iloc[0] * 100
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=_norm.index, y=_norm["hs300"], name="沪深300",
+                                     line=dict(color="#60a5fa", width=1.5)))
+            fig.add_trace(go.Scatter(x=_norm.index, y=_norm["zz1000"], name="中证1000",
+                                     line=dict(color="#f59e0b", width=1.5)))
+            if "zz2000" in _norm.columns:
+                fig.add_trace(go.Scatter(x=_norm.index, y=_norm["zz2000"], name="中证2000（微盘）",
+                                         line=dict(color="#a78bfa", width=1.2, dash="dot")))
+            fig.update_layout(title=dict(text="② 大小盘 / 微盘走势（区间起点归一 100）",
+                                         font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
+            st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
+            st.caption(f"20 日：小盘 {fmt(style20, '%', 1, True)}、微盘 {fmt(micro20, '%', 1, True)}。"
+                       "**看什么**：只看三条线有没有张开、谁在下面——分叉=风格在切换，"
+                       "收敛=同涨同跌。小盘与微盘同时跑输时，「指数没跌」不代表持仓没亏；"
+                       "微盘单独塌陷往往是流动性危机的先行信号。起点归一 100 会让"
+                       "「最近涨得多」看着像「一直强」，所以别读绝对高度，读张口方向。")
+    else:
+        st.info("大小盘指数缺失，无法画风格走势。")
 
-# ---- ③ 两融：再看「杠杆在加还是在撤」 ----
-if mg_v and not mg_v["series_ratio"].empty:
-    _sr = _clip(mg_v["series_ratio"])
-    fig.add_trace(go.Scatter(x=_sr.index, y=_sr.values, mode="lines", name="两融占流通市值",
-                             line=dict(color="#f59e0b", width=1.6), showlegend=False),
-                  row=2, col=1)
-    fig.add_hline(y=TH["rzyezb"]["warn"], line=dict(color="#f59e0b", width=0.9, dash="dot"),
-                  row=2, col=1)
-else:
-    fig.add_annotation(text="两融数据缺失", x=0.5, y=0.5, xref="x domain", yref="y domain",
-                       showarrow=False, row=2, col=1)
+c3, c4 = st.columns(2)
 
-# ---- ④ ERP：最后看「这个价值不值」 ----
-q20 = float(erp_h["series"].quantile(0.2)) if erp_h and not erp_h["series"].empty else None
-if erp_h and not erp_h["series"].empty:
-    _e = _clip(erp_h["series"])
-    fig.add_trace(go.Scatter(x=_e.index, y=_e.values, mode="lines", name="ERP",
-                             line=dict(color="#60a5fa", width=1.6), showlegend=False),
-                  row=2, col=2)
-    fig.add_hline(y=q20, line=dict(color="#f59e0b", width=0.8, dash="dot"), row=2, col=2)
-    _pe = _clip(erp_h["series_pe"])
-    fig.add_trace(go.Scatter(x=_pe.index, y=_pe.values, mode="lines", name="PE",
-                             line=dict(color="#94a3b8", width=1.2), showlegend=False),
-                  row=3, col=1)
-else:
-    fig.add_annotation(text="ERP 数据缺失", x=0.5, y=0.5, xref="x domain", yref="y domain",
-                       showarrow=False, row=2, col=2)
+# ---- 3. 两融：再看「杠杆在加还是在撤」 ----
+with c3:
+    if mg_v and not mg_v["series_ratio"].empty:
+        _sr = _clip(mg_v["series_ratio"])
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=_sr.index, y=_sr.values, mode="lines", name="两融占流通市值",
+                                 line=dict(color="#f59e0b", width=1.6)))
+        fig.add_hline(y=TH["rzyezb"]["warn"], line=dict(color="#f59e0b", width=0.9, dash="dot"))
+        fig.update_layout(title=dict(text="③ 融资余额 ÷ 流通市值（存量杠杆）",
+                                     font=dict(size=12, color="#e2e8f0")), **_LAYOUT)
+        fig.update_yaxes(ticksuffix="%")
+        st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
+        _mg_head = (f"存量占比 {fmt(mg_v['rzyezb'], '%')}（{_pct_s(mg_v['rzyezb_pct'])}）；"
+                    if mg_v else "")
+        st.caption(_mg_head
+                   + f"流量温度计 融资买入占比 {fmt(rz_buy, '%')}（{_pct_s(rz_buy_pct)}，"
+                     f"{TH['rz_buy']['warn']:.1f}/{TH['rz_buy']['crit']:.1f} 为偏高/过热）。"
+                     "**看什么**：看斜率不看高度——连续陡升=情绪升温，缓降=去杠杆。"
+                     f"橙点线 {TH['rzyezb']['warn']:.2f}%（p90）是当下可比的偏高线。"
+                     "存量占比很钝，想知道「今天有没有人在加杠杆」请看融资买入占比。")
+    else:
+        st.info("两融数据不足。")
 
-fig.update_layout(**{**_COMMON, "height": 760, "dragmode": "pan",
-                     "margin": dict(l=8, r=8, t=64, b=8),
-                     "legend": dict(orientation="h", y=1.075, x=0, font=dict(size=10))})
-fig.update_xaxes(**_GRID)
-fig.update_yaxes(**_GRID)
-# shared_xaxes 只把**同一列**的轴串起来（x→x3、x2→x4），左右两列并不互通。
-# 要四张图一起缩放，必须把所有 x 轴都 matches 到同一个主轴上。
-# 注意先把 x 自己的 matches 清掉，否则会形成 x→x3 与 x3→x 的环。
-fig.layout["xaxis"].matches = None
-for _xk in ("xaxis2", "xaxis3", "xaxis4", "xaxis5"):
-    fig.layout[_xk].matches = "x"
-fig.update_yaxes(ticksuffix="x", row=1, col=1)
-fig.update_yaxes(row=1, col=2)
-fig.update_yaxes(ticksuffix="%", row=2, col=1)
-fig.update_yaxes(ticksuffix="%", row=2, col=2)
-fig.update_yaxes(ticksuffix="x", row=3, col=1)
-# 日期刻度只在最下面那行（PE，通栏）显示。第 2 行虽然各自是所在列的底部，
-# 但下面还有一整行，重复显示日期会让版面变挤。
-fig.update_xaxes(showticklabels=False, row=2, col=1)
-fig.update_xaxes(showticklabels=False, row=2, col=2)
-# 子图标题的默认字体是 16px 黑色，在深色底上等于看不见——必须逐个覆盖
-for _an in fig.layout.annotations:
-    _an.font = dict(size=11, color="#cbd5e1")
-st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
-
-# ---- 四段「看什么」按 ①→④ 排在图下方 ----
-_cap1 = ((f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}，成交额 {amt_yi:,.0f} 亿）。"
-          if amt_yi is not None else f"当前 {fmt(amt_ratio, 'x')}（{_pct_s(amt_pct)}）。")
-         + f"**看什么**：红虚线 {TH['amt_ratio']['crit']:.2f}x 以上是情绪高潮、"
-           f"绿点线 {TH['amt_dry']['crit']:.2f}x 以下是地量，中间全是存量博弈——"
-           "没有增量资金，指数级别的行情推不动。用全 A 而不是沪深300："
-           "国家队护盘扫 ETF 会把沪深300 顶到 2x，那是见底不是过热。")
-
-_cap2 = (f"20 日：小盘 {fmt(style20, '%', 1, True)}、微盘 {fmt(micro20, '%', 1, True)}。"
-         "**看什么**：只看三条线有没有张开、谁在下面——分叉=风格在切换，收敛=同涨同跌。"
-         "小盘与微盘同时跑输时，「指数没跌」不代表持仓没亏；"
-         "微盘单独塌陷往往是流动性危机的先行信号。起点归一 100 会让"
-         "「最近涨得多」看着像「一直强」，所以别读绝对高度，读张口方向。")
-
-_cap3 = ((f"存量占比 {fmt(mg_v['rzyezb'], '%')}（{_pct_s(mg_v['rzyezb_pct'])}）；"
-          if mg_v else "")
-         + f"流量温度计 融资买入占比 {fmt(rz_buy, '%')}（{_pct_s(rz_buy_pct)}，"
-           f"{TH['rz_buy']['warn']:.1f}/{TH['rz_buy']['crit']:.1f} 为偏高/过热）。"
-           "**看什么**：看斜率不看高度——连续陡升=情绪升温，缓降=去杠杆。"
-           f"橙点线 {TH['rzyezb']['warn']:.2f}%（p90）是当下可比的偏高线。"
-           "存量占比很钝，想知道「今天有没有人在加杠杆」请看融资买入占比。")
-
-if erp_h:
-    _rate_gap = erp_h["erp"] - erp_h["erp_at_med_y10"]
-    _cap4 = (f"当前 ERP {erp_h['erp']:+.2f}%（全历史 {_pct_s(erp_h['erp_pct'])}、"
-             f"近 3 年 {_pct_s(erp_h['erp_pct_3y'])}）；PE {erp_h['pe']:.2f} 倍"
-             f"（{_pct_s(erp_h['pe_pct'])}，中位 {erp_h['pe_med']:.2f}）。"
-             "**看什么**：蓝线往下走 = 相对债券变贵，即赔率变差——它说的是"
-             "「新钱买股票不如买债券划算」，**不是卖出信号**，也不等于看空。"
-             f"橙点线 = ERP 全历史 20 分位 {q20:.2f}%（2016 起算，不随窗口变）——"
-             "跌破它意味着赔率进入历史上最贵的 1/5（本窗口内 2019-2021 曾跌到 +1.99%）。"
-             f"**为什么高 ERP 不算真便宜**：这 {erp_h['erp']:.2f} 个点里有 {_rate_gap:.2f} 个点"
-             f"是 10Y {y10_shown:.2f}% 低于中位 {erp_h['y10_med']:.2f}% 给的；"
-             f"若利率回到中位、PE 不变，ERP 只有 {erp_h['erp_at_med_y10']:+.2f}%"
-             f"（约 {_pct_s(erp_h['erp_pct_at_med_y10'])}）。"
-             f"**上下三行各有纵轴，别横向比高低**：橙点线换算成 PE 是 "
-             f"{100 / (q20 + y10_shown):.1f} 倍（PE = 100 ÷ (ERP + 10Y)），"
-             "已高于 2016 年以来 PE 最高 19.09 —— 利率越低，这条线对应的 PE 越高，"
-             "所以它在低利率环境里几乎不可能被触发。"
-             "最下面那行 PE 才是判断贵贱的主指标；ERP 只回答相对债券划不划算。"
-             "只有 ERP 高分位 **且** PE 低分位，才是真便宜。")
-else:
-    _cap4 = "ERP 数据不足（指数 PE 或国债收益率缺失）。"
-
-_ca, _cb = st.columns(2)
-_ca.caption(_cap1)
-_cb.caption(_cap2)
-_cc, _cd = st.columns(2)
-_cc.caption(_cap3)
-_cd.caption(_cap4)
+# ---- 4. ERP：最后看「这个价值不值」 ----
+with c4:
+    if erp_h and not erp_h["series"].empty:
+        _e_all = erp_h["series"]
+        q20 = float(_e_all.quantile(0.2))          # 全历史 20 分位，不随显示窗口变化
+        _e = _clip(_e_all)
+        _pe = _clip(erp_h["series_pe"])
+        # 上下两行、各自独立纵轴，共用 x 轴。之前"左轴 ERP + 右轴 PE"叠在一张图上，
+        # PE 线（13.1 倍）和 ERP 20 分位线（3.71%）像素上几乎同高，会被读成
+        # "PE 正好落在橙线上"——纯属两套刻度的巧合，所以拆成两行。
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                            vertical_spacing=0.10, row_heights=[0.62, 0.38])
+        fig.add_trace(go.Scatter(x=_e.index, y=_e.values, mode="lines", name="ERP（上行，%）",
+                                 line=dict(color="#60a5fa", width=1.6)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=_pe.index, y=_pe.values, mode="lines", name="PE（下行，倍）",
+                                 line=dict(color="#94a3b8", width=1.2)), row=2, col=1)
+        fig.add_hline(y=q20, line=dict(color="#f59e0b", width=0.8, dash="dot"), row=1, col=1)
+        fig.update_layout(**{**_COMMON, "height": 330,
+                             "title": dict(text=f"④ 沪深300 ERP 与 PE（10Y 国债 {y10_shown:.2f}%）",
+                                           font=dict(size=12, color="#e2e8f0"))})
+        fig.update_xaxes(**_GRID)
+        fig.update_yaxes(**_GRID, ticksuffix="%", row=1, col=1)
+        fig.update_yaxes(**_GRID, ticksuffix="x", row=2, col=1)
+        st.plotly_chart(_fix_axis(fig), width="stretch", config=_CFG)
+        _rate_gap = erp_h["erp"] - erp_h["erp_at_med_y10"]
+        st.caption(
+            f"当前 ERP {erp_h['erp']:+.2f}%（全历史 {_pct_s(erp_h['erp_pct'])}、"
+            f"近 3 年 {_pct_s(erp_h['erp_pct_3y'])}）；PE {erp_h['pe']:.2f} 倍"
+            f"（{_pct_s(erp_h['pe_pct'])}，中位 {erp_h['pe_med']:.2f}）。"
+            "**看什么**：蓝线往下走 = 相对债券变贵，即赔率变差——它说的是"
+            "「新钱买股票不如买债券划算」，**不是卖出信号**，也不等于看空。"
+            f"橙点线 = ERP 全历史 20 分位 {q20:.2f}%（2016 起算，不随窗口变）——"
+            "跌破它意味着赔率进入历史上最贵的 1/5。"
+            f"**为什么高 ERP 不算真便宜**：这 {erp_h['erp']:.2f} 个点里有 {_rate_gap:.2f} 个点"
+            f"是 10Y {y10_shown:.2f}% 低于中位 {erp_h['y10_med']:.2f}% 给的；"
+            f"若利率回到中位、PE 不变，ERP 只有 {erp_h['erp_at_med_y10']:+.2f}%"
+            f"（约 {_pct_s(erp_h['erp_pct_at_med_y10'])}）。"
+            f"**上下两行各有纵轴，别横向比高低**：橙点线换算成 PE 是 "
+            f"{100 / (q20 + y10_shown):.1f} 倍（PE = 100 ÷ (ERP + 10Y)），"
+            f"已高于 2016 年以来 PE 最高 19.09——利率越低这条线对应的 PE 越高，"
+            "所以它在低利率环境里几乎不可能被触发。下行 PE 才是判断贵贱的主指标；"
+            "ERP 只回答相对债券划不划算。只有 ERP 高分位 **且** PE 低分位，才是真便宜。")
+    else:
+        st.info("ERP 数据不足（指数 PE 或国债收益率缺失）。")
 
 
 # =========================================================
