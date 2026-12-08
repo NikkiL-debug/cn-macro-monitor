@@ -429,9 +429,9 @@ check("空字符串不产生条目", "s_sh000922" in _q, False)
 check("脏输入不抛异常", pq("garbage;;v_x=;"), {})
 check("缺字段不抛异常", pq('v_s_a="1~A~000000"'), {})
 
-RT_CODES = {"hs300": "s_sh000300", "zz500": "s_sh000905", "zz1000": "s_sh000852",
+RT_CODES = {"hs300": "s_sh000300", "a500": "s_sh000510", "zz1000": "s_sh000852",
             "all_a": "s_sh000985", "div": "s_sh000922"}
-RT_NAMES = {"hs300": "沪深300", "zz500": "中证500", "zz1000": "中证1000",
+RT_NAMES = {"hs300": "沪深300", "a500": "中证A500", "zz1000": "中证1000",
             "all_a": "中证全指", "div": "中证红利"}
 ns.update({"RT_CODES": RT_CODES, "RT_NAMES": RT_NAMES})
 rb = ns["rt_bar_html"]
