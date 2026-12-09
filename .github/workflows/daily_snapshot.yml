@@ -1,19 +1,30 @@
 name: Daily CN snapshot
 
-# 每天跑两次，而不是一次。原因是各数据源的发布时点差得比想象中远（2026-12-07 实测）：
+# 每天跑三次（两次全量 + 一次盘前轻量兜底）：
 #   15:00 收盘  → 涨跌停池/指数收盘价即可用
 #   ~17:30     → 中债 10Y 当日曲线
 #   ~18:30     → 中证指数官网当日滚动 PE（18:03 抓还没出，19:15 已出）
-#   20:00-21:00→ 两融余额（19:15 抓仍停在上一交易日，是最后落地的一个）
+#   20:00-21:00→ 东财两融晚间批次（偶有延迟至次日 08:30-09:00 交易所正式发布）
 # 所以：
-#   19:20 抢早——指数/涨跌停/10Y 已可用，两融大概率还是昨天（页面标注 as-of，不伪装）
-#   21:10 补全——等两融落地后覆盖同一份快照
-# 只跑一次的话，无论选 19:20 还是 21:10 都会有"某项是昨天的、却盖着今天的时间戳"。
+#   19:20 全量抢早——指数/涨跌停/10Y/广度齐全，两融大概率还是昨天（页面标注 as-of）
+#   21:10 全量补全——等两融晚间落地后覆盖同一份快照
+#   09:10 盘前轻量——仅重拉 margin.csv（~5s，跳过 200 只个股广度与历史归档），
+#                    兜底前一晚两融延迟，确保 09:30 开盘前杠杆层拿到完整 T-1 口径
 on:
   schedule:
-    - cron: "20 11 * * 1-5"   # 11:20 UTC = 19:20 CST，抢早
-    - cron: "10 13 * * 1-5"   # 13:10 UTC = 21:10 CST，补全两融
-  workflow_dispatch:          # 也支持手动触发
+    - cron: "10 1 * * 1-5"    # 01:10 UTC = 09:10 CST，盘前轻量补两融
+    - cron: "20 11 * * 1-5"   # 11:20 UTC = 19:20 CST，盘后全量抢早
+    - cron: "10 13 * * 1-5"   # 13:10 UTC = 21:10 CST，盘后全量补全
+  workflow_dispatch:          # 也支持手动触发，可选仅补两融
+    inputs:
+      mode:
+        description: "运行模式（full=全量快照 / margin-only=仅补两融）"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - margin-only
 
 permissions:
   contents: write
@@ -25,6 +36,8 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
+    env:
+      IS_MARGIN_ONLY: ${{ github.event.schedule == '10 1 * * 1-5' || github.event.inputs.mode == 'margin-only' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,15 +49,20 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
-      # 只有数据齐全才退出 0；缺源会退出 1，让这一步变红、且不提交残缺快照
+      # 盘前 09:10 轻量模式：只重拉 cache/margin.csv（不建当日新快照，不跑广度）
+      - name: Refresh margin only (pre-market)
+        if: env.IS_MARGIN_ONLY == 'true'
+        run: python cn_data.py --margin-only
+
+      # 盘后全量模式：只有数据齐全才退出 0；缺源会退出 1，让这一步变红、且不提交残缺快照
       - name: Build snapshot
+        if: env.IS_MARGIN_ONLY != 'true'
         run: python refresh_snapshot.py
 
       # 历史判级归档：用 CSV 回溯 2016 至今的判级，落盘 cache/state_hist.json。
-      # 约 74s（2657 期 × 27ms），放在这里而不是页面里，是因为页面每次缓存过期都要白等。
-      # 非致命：失败时页面会退回现场重算最近 120 期（慢 3s，不会白屏），
-      # 所以用 continue-on-error 而不是让整条工作流变红、连当天快照都不提交。
+      # 盘前轻量模式跳过（页面会按 margin.csv mtime 自动现场重算尾部 5 天，省去 74s）。
       - name: Rebuild state history
+        if: env.IS_MARGIN_ONLY != 'true'
         continue-on-error: true
         run: python cn_hist.py
 
@@ -60,6 +78,11 @@ jobs:
             echo "cache 无变化，跳过提交"
             exit 0
           fi
-          git commit -m "chore: CN snapshot $(date -u +%Y-%m-%d)"
+          if [ "$IS_MARGIN_ONLY" = "true" ]; then
+            MSG="chore: CN margin refresh $(date -u +%Y-%m-%d)"
+          else
+            MSG="chore: CN snapshot $(date -u +%Y-%m-%d)"
+          fi
+          git commit -m "$MSG"
           git pull --rebase origin main
           git push
