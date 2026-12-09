@@ -283,6 +283,19 @@ table.buf th { text-align:left; color:#94a3b8; font-weight:600; font-size:.70rem
     padding:5px 8px; border-bottom:1px solid rgba(148,163,184,.18); }
 table.buf td { padding:6px 8px; border-bottom:1px solid rgba(148,163,184,.07); color:#cbd5e1; }
 table.buf td.mono { font-family:ui-monospace,Consolas,monospace; }
+/* 行业名气泡：hover 与 click（:focus）都能触发。
+   触屏没有 hover，只靠 hover 的话手机上永远看不到；加 tabindex 后点一下就能展开，
+   再点别处失焦收起。刻意不用 title 属性：原生提示会晚 1 秒弹出，和自定义气泡重复。 */
+.sec-tip { border-bottom:1px dotted rgba(148,163,184,.55); cursor:help;
+    outline:none; position:relative; }
+.sec-tip:hover::after, .sec-tip:focus::after {
+    content:attr(data-tip); position:absolute; left:0; top:150%; z-index:80;
+    width:max-content; max-width:260px; white-space:normal; text-align:left;
+    background:#0b1220; color:#e2e8f0; border:1px solid rgba(148,163,184,.35);
+    font-size:.70rem; font-weight:400; line-height:1.55; padding:7px 9px;
+    border-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,.5);
+}
+table.buf td { position:relative; }
 .b-wide { color:#6ee7b7; font-weight:700; }
 .b-tight { color:#fcd34d; font-weight:700; }
 .b-crit { color:#fca5a5; font-weight:700; }
@@ -647,6 +660,24 @@ def build_deltas(idx: dict, mg, M: dict) -> dict:
 
 
 # ---- 板块结构：中证一级行业的横截面读数（只观察，绝不判级）----
+SECTOR_TIPS = {
+    "000928": "煤炭、石油石化、油服。上游资源，跟着油价/煤价走。",
+    "000929": "基础化工、钢铁、有色、建材、造纸。中游制造的上游原料。",
+    "000930": "机械、电力设备（含光伏/锂电）、军工、交运、建筑。",
+    "000931": "汽车、家电、纺服、零售、社服（酒店旅游）。景气跟居民可选支出走。",
+    "000932": "食品饮料（含白酒）、农牧、日用消费品。防御属性最强的一档。",
+    "000933": "化学制药、生物制品、医疗器械、医疗服务。",
+    "000934": "银行、保险、证券、房地产。权重股集中，指数弹性小。",
+    "000935": "造硬件、写软件：半导体（设计/制造/设备/材料）、电子（消费电子/元件/面板）、"
+              "软件、IT 服务。前十大＝寒武纪、中芯国际、立讯精密、北方华创、中微、海光、"
+              "澜起、京东方、工业富联、兆易创新。",
+    "000936": "卖连接、卖内容：光模块与通信设备（中际旭创、新易盛、天孚、中兴）、"
+              "三大运营商、传媒（分众）。官方一级行业名「通信服务」，旧称「电信业务」。"
+              "注意：光模块在这里，不在信息技术。",
+    "000937": "电力、燃气、水务、环保。现金流稳、股息高，利率敏感。",
+}
+
+
 def sector_table(sec: dict, idx: dict, names: dict) -> tuple[list, dict]:
     """中证一级行业横截面：相对强度 / 成交额份额 / 估值分位 / 位置。
 
@@ -722,12 +753,25 @@ def sector_table(sec: dict, idx: dict, names: dict) -> tuple[list, dict]:
     return rows, meta
 
 
-def sector_rows_html(rows: list) -> str:
+def sector_rows_html(rows: list, tips: dict | None = None) -> str:
     """板块表行。两种颜色语义必须分开，否则一眼读不出重点：
 
     · 相对强度 = **行情色**（红涨绿跌，它本质是涨跌幅）；
     · 份额分位 / PE 分位 = **风险色**（越极端越红，它是拥挤度/贵）。
+
+    `tips` 传「代码 → 一句话定义」，行业名会变成可悬停的气泡。
+    用 title 属性做兜底：触屏没有 hover，长按/点一下仍能看到原生提示。
     """
+    tips = tips or {}
+
+    def _name_cell(r) -> str:
+        tip = tips.get(r.get("code") or "")
+        if not tip:
+            return f'<td>{r["name"]}</td>'
+        # tabindex 让 span 可聚焦：点一下展开气泡（触屏唯一可行方式），点别处收起。
+        return (f'<td><span class="sec-tip" tabindex="0" data-tip="{tip}">'
+                f'{r["name"]}</span></td>')
+
     def _rel(v):
         if v is None:
             return '<td class="mono" style="color:#64748b;text-align:right">—</td>'
@@ -743,7 +787,7 @@ def sector_rows_html(rows: list) -> str:
     out = []
     for r in rows:
         out.append(
-            f'<tr><td>{r["name"]}</td>'
+            f'<tr>{_name_cell(r)}'
             f'<td class="mono" style="text-align:right">{r["share"]:.1f}%</td>'
             f'{_risk(r["share_pct"])}'
             f'{_rel(r["rel20"])}'
@@ -751,7 +795,7 @@ def sector_rows_html(rows: list) -> str:
             f'{_risk(r["pe_pct"], 85, 70)}'
             f'<td class="mono" style="text-align:right">{r["dd250"]:+.0f}%</td></tr>'
             if r["share"] is not None else
-            f'<tr><td>{r["name"]}</td><td colspan="6" '
+            f'<tr>{_name_cell(r)}<td colspan="6" '
             f'style="color:#64748b">数据缺失</td></tr>'
         )
     return "".join(out)
@@ -2416,7 +2460,7 @@ if SEC_ROWS:
 
     st.markdown(
         '<div class="buf-wrap"><div class="buf-title">'
-        f'板块结构 · 中证一级行业（10 个） · as-of {_sec_asof} '
+        f'板块结构 · 中证一级行业（10 个，中证800 行业指数） · as-of {_sec_asof} '
         '｜ 只描述结构，不给买卖结论</div>'
         '<table class="buf"><thead><tr>'
         '<th>行业</th><th style="text-align:right">份额</th>'
@@ -2424,8 +2468,14 @@ if SEC_ROWS:
         '<th style="text-align:right">20日</th><th style="text-align:right">60日</th>'
         '<th style="text-align:right">PE分位</th><th style="text-align:right">距高点</th>'
         '</tr></thead>'
-        f'<tbody>{sector_rows_html(SEC_ROWS)}</tbody></table>'
+        f'<tbody>{sector_rows_html(SEC_ROWS, SECTOR_TIPS)}</tbody></table>'
         + (f'<div class="note" style="margin:6px 0 0 2px;">{_conc}</div>' if _conc else "")
+        + '<div class="note" style="margin:4px 0 0 2px;color:#94a3b8;">'
+          '<b>信息技术 ≠ 通信服务</b>：前者「造」——半导体、电子、软件；'
+          '后者「连」——光模块与通信设备、三大运营商、传媒。'
+          '<b>光模块（中际旭创、新易盛）算通信服务，不算信息技术</b>，这是最容易看错的一处。'
+          '把鼠标停在行业名上（手机上点一下）有定义气泡。'
+          '</div>'
         + '</div>',
         unsafe_allow_html=True,
     )

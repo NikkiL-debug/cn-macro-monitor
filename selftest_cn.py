@@ -34,7 +34,7 @@ WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "wo
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
-               "G_KEYS", "LEVEL_CN", "ITEM_CN"}
+               "G_KEYS", "LEVEL_CN", "ITEM_CN", "SECTOR_TIPS"}
 
 tree = ast.parse(io.open(SRC, encoding="utf-8").read())
 
@@ -806,6 +806,26 @@ import cn_data as _D2  # noqa: E402
 check("中证一级行业 10 个", len(_D2.SECTOR_CODES), 10)
 _missing = [c for c in _D2.SECTOR_CODES if not (SRC.parent / "cache" / f"sec_{c}.csv").exists()]
 check("10 个行业的 CSV 都已落盘", _missing, [])
+
+# 行业名要与中证官方口径一致：000936 一级行业叫「通信服务」，旧称「电信业务」。
+# 2026-12 用户就是被旧名误导，问「信息技术和电信业务有什么区别」。
+check("000936 用官方名「通信服务」", _D2.SECTOR_CODES["000936"], "通信服务")
+check("000929 用官方名「原材料」", _D2.SECTOR_CODES["000929"], "原材料")
+
+# 气泡：10 个行业必须一一对应，且内容里不许有双引号（会截断 HTML 属性）
+_TIPS = ns["SECTOR_TIPS"]
+check("气泡覆盖全部行业", sorted(_TIPS), sorted(_D2.SECTOR_CODES))
+check("气泡里没有双引号（会破坏 data-tip 属性）",
+      [k for k, v in _TIPS.items() if '"' in v], [])
+check("气泡里没有换行（HTML 属性里会被压平）",
+      [k for k, v in _TIPS.items() if "\n" in v], [])
+_tip_html = _sh([{**_rows[0], "code": "000936", "name": "通信服务"}], _TIPS)
+check_true("行业名渲染成气泡（data-tip）", "data-tip=" in _tip_html)
+check_true("气泡可聚焦（触屏靠点击展开）", 'tabindex="0"' in _tip_html)
+check("不用 title 属性（会和自定义气泡重复）", _tip_html.count("title="), 0)
+check_true("气泡文案进到了属性里", "光模块" in _tip_html)
+check("没有气泡数据时不崩，退回纯文本",
+      _sh([{**_rows[0], "code": "999999"}], _TIPS).count("data-tip"), 0)
 
 # 2026-12-09 线上事故：Streamlit Cloud 重跑脚本但不重新 import 模块，
 # 进程里的 cn_data 是旧版（无 SECTOR_CODES）→ 整页 AttributeError。
