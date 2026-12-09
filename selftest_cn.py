@@ -807,6 +807,15 @@ check("中证一级行业 10 个", len(_D2.SECTOR_CODES), 10)
 _missing = [c for c in _D2.SECTOR_CODES if not (SRC.parent / "cache" / f"sec_{c}.csv").exists()]
 check("10 个行业的 CSV 都已落盘", _missing, [])
 
+# 2026-12-09 线上事故：Streamlit Cloud 重跑脚本但不重新 import 模块，
+# 进程里的 cn_data 是旧版（无 SECTOR_CODES）→ 整页 AttributeError。
+# 所以看板运行时**不许**直接碰 D.SECTOR_CODES，只能走文件头的 getattr 兜底。
+_DASH_SRC = (SRC.parent / "cn_market_dashboard.py").read_text(encoding="utf-8")
+check("看板运行时不再直接引用 D.SECTOR_CODES",
+      _DASH_SRC.count("D.SECTOR_CODES"), 0)
+check_true("兜底用 getattr，旧模块下也不会崩",
+           'getattr(D, "SECTOR_CODES", None) or {}' in _DASH_SRC)
+
 print()
 print("=" * 64)
 if fails:

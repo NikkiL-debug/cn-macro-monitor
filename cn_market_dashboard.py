@@ -54,6 +54,12 @@ BASE = Path(__file__).resolve().parent
 CACHE = BASE / "cache"
 CN_TZ = ZoneInfo("Asia/Shanghai")
 
+# 行业代码表只从 cn_data 取一次，且**允许它不存在**。
+# 2026-12-09 线上真实事故：Streamlit Cloud 收到新提交后重跑了脚本，但进程里的
+# cn_data 还是旧模块（没有 SECTOR_CODES）→ 取属性抛 AttributeError，
+# 整页 500。板块块是纯观察的可选功能，绝不该因为它把判级一起拖死。
+SEC_CODES = getattr(D, "SECTOR_CODES", None) or {}
+
 st.set_page_config(page_title="A 股状态与杠杆情绪看板", page_icon="🇨🇳",
                    layout="wide", initial_sidebar_state="collapsed")
 
@@ -393,8 +399,9 @@ def load_data(force_refresh: bool = False) -> dict:
         "idx": idx,
         "y10": _read_csv("cn10y"),
         "margin": _read_csv("margin"),
-        # 中证一级行业：只给「板块结构」那块用，不进判级
-        "sector": {c: _read_csv(f"sec_{c}") for c in D.SECTOR_CODES},
+        # 中证一级行业：只给「板块结构」那块用，不进判级。
+        # SEC_CODES 可能是空的（见文件头的兜底说明），那时整块不渲染，其余照常。
+        "sector": {c: _read_csv(f"sec_{c}") for c in SEC_CODES},
     }
 
 
@@ -2392,7 +2399,7 @@ st.markdown(
 # 为什么不并进三层：行业相对强度和大小盘/微盘是同一个毛病 —— 均值回复。
 # 20 日最强的行业，后 20 日往往跑输；拿它判方向会给出反向指令。
 # 所以这块只回答两个它答得准的问题：钱在往哪去、哪里挤了（拥挤度那列才有信号）。
-SEC_ROWS, SEC_META = sector_table(SEC, idx, D.SECTOR_CODES)
+SEC_ROWS, SEC_META = sector_table(SEC, idx, SEC_CODES)
 
 if SEC_ROWS:
     _sec_asof = max((df["date"].iloc[-1].date() for df in SEC.values()
