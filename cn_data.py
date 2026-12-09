@@ -233,19 +233,54 @@ def fetch_all_list(pages: int = 8) -> pd.DataFrame | None:
 # =========================================================
 # 5. 涨停池（东财 push2ex）
 # =========================================================
-def _limit_pool_one(api: str, extra: dict, day: date) -> int | None:
+def _limit_pool_one(api: str, extra: dict, day: date) -> tuple[int | None, str | None]:
+    """返回 (家数, 接口自报的日期)。**date 参数不可信**，见 fetch_limit_pools。"""
     params = {"ut": "7eea3edcaed734bea9cbfc24409ed989", "dpt": "wz.ztzt",
               "Pageindex": 0, "pagesize": 5, "date": day.strftime("%Y%m%d")}
     params.update(extra)
     r = _get(f"https://push2ex.eastmoney.com/{api}", params, timeout=15, retries=2)
     if r is None:
-        return None
+        return None, None
     try:
         d2 = (r.json() or {}).get("data") or {}
         tc = d2.get("tc")
-        return None if tc is None else int(tc)
+        return (None if tc is None else int(tc)), (str(d2.get("qdate")) if d2.get("qdate") else None)
     except Exception:
-        return None
+        return None, None
+
+
+def _parse_qdate(q) -> date | None:
+    """接口的 qdate 是 20261209 这种整数/字符串，转成 date。"""
+    try:
+        s = str(int(q))
+        if len(s) == 8:
+            return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except Exception:
+        pass
+    return None
+
+
+def _prev_weekday(d: date) -> date:
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def resolve_limit_date(qdate, requested: date, now: datetime) -> date:
+    """把「接口自报日期 / 请求日期 / 此刻」收敛成一个可信的数据日期。
+
+    两条规则，都来自 2026-12-09 那次误标：
+    1) **qdate 优先**。实测 `date=20261208` 也会返回当日池子（qdate=20261209），
+       说明接口并不按请求日期取数，请求日期只能当兜底。
+    2) **09:30 之前不可能有"今天"的池子**。开盘前那次抓取拿到的是上一交易日的
+       收盘池，旧版却按请求日期打了今天的戳，于是 12-08 的 108 家涨停被记成 12-09，
+       stale_days 还算成 0 —— 页面因此挂出一条假的「涨停取 12-09、指数取 12-08」告警。
+    """
+    real = _parse_qdate(qdate) or requested
+    if real == now.date() and (now.hour, now.minute) < (9, 30):
+        real = _prev_weekday(real)
+    return real
 
 
 def fetch_limit_pools(d: date | None = None, back: int = 4) -> dict | None:
@@ -254,17 +289,23 @@ def fetch_limit_pools(d: date | None = None, back: int = 4) -> dict | None:
     push2ex 会间歇性抽风（实测同一天可返回 data=None），且周末/节假日请求当日必然空。
     所以按「今天 → 往前逐个工作日」回退，最多 back 个交易日；拿到就锁定那一天并标注，
     绝不把「抓不到」填成 0 —— 0 家涨停和「没有数据」在信号上是相反的。
+
+    **日期以响应里的 qdate 为准**（见 resolve_limit_date）：请求日期接口不遵守，
+    按它打戳会把上一交易日的池子记成今天。盘中拿到的是当日**未完成**的数，
+    这个如实标注（stale_days=0），页面那条口径告警本来就该出现。
     """
     cur = d or today_cn()
     tried = []
     for _ in range(back):
         if cur.weekday() < 5:
-            zt = _limit_pool_one("getTopicZTPool", {"sort": "fbt:asc"}, cur)
-            dt = _limit_pool_one("getTopicDTPool", {"sort": "fund:asc"}, cur)
+            zt, qz = _limit_pool_one("getTopicZTPool", {"sort": "fbt:asc"}, cur)
+            dt, qd = _limit_pool_one("getTopicDTPool", {"sort": "fund:asc"}, cur)
             tried.append(cur.isoformat())
             if zt is not None or dt is not None:
-                return {"date": cur.strftime("%Y%m%d"), "zt": zt, "dt": dt,
-                        "tried": tried, "stale_days": (today_cn() - cur).days}
+                real = resolve_limit_date(qz or qd, cur, datetime.now(CN_TZ))
+                return {"date": real.strftime("%Y%m%d"), "zt": zt, "dt": dt,
+                        "tried": tried,
+                        "stale_days": max(0, (today_cn() - real).days)}
         cur -= timedelta(days=1)
     return None
 

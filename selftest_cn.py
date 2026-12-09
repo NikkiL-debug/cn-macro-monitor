@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import io
 import itertools
+import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -719,6 +720,41 @@ _names |= {t.id for n in tree.body if isinstance(n, ast.Assign)
            for t in n.targets if isinstance(t, ast.Name)}
 check("cn_hist 需要的符号在看板里齐全",
       sorted((cn_hist.PURE_FUNCS | cn_hist.PURE_ASSIGN) - _names), [])
+
+print()
+print("=" * 64)
+print("[20] 涨跌停池的日期口径（2026-12-09 把 12-08 的池子标成今天）")
+print("=" * 64)
+# 东财 push2ex 不遵守 date 参数：传 20261208 也返回当日池子，只有 qdate 可信。
+# 旧版按请求日期打戳 → 08:02 那次抓取把 12-08 的 108 家涨停记成 12-09，
+# 页面挂出一条假的「涨停取 12-09、指数取 12-08」口径告警。
+import cn_data as _D  # noqa: E402
+
+_TZ = _D.CN_TZ
+_rl = _D.resolve_limit_date
+check("qdate 能解析（int 与 str）",
+      (_D._parse_qdate(20261209), _D._parse_qdate("20261209")), (date(2026, 12, 9), date(2026, 12, 9)))
+check("开盘前拿到「今天」的池子 -> 归到上一交易日",
+      _rl("20261209", date(2026, 12, 9), datetime(2026, 12, 9, 8, 2, tzinfo=_TZ)), date(2026, 12, 8))
+check("开盘前 qdate 就是昨天 -> 昨天",
+      _rl("20261208", date(2026, 12, 9), datetime(2026, 12, 9, 8, 2, tzinfo=_TZ)), date(2026, 12, 8))
+check("盘中 -> 今天（未完成数如实标注，不假装是收盘）",
+      _rl("20261209", date(2026, 12, 9), datetime(2026, 12, 9, 11, 11, tzinfo=_TZ)), date(2026, 12, 9))
+check("收盘后 -> 今天",
+      _rl("20261209", date(2026, 12, 9), datetime(2026, 12, 9, 19, 20, tzinfo=_TZ)), date(2026, 12, 9))
+check("qdate 缺失 -> 退回请求日期",
+      _rl(None, date(2026, 12, 9), datetime(2026, 12, 9, 19, 20, tzinfo=_TZ)), date(2026, 12, 9))
+check("qdate 优先于请求日期（请求 12-08 拿到 12-09 的池子）",
+      _rl("20261209", date(2026, 12, 8), datetime(2026, 12, 9, 19, 20, tzinfo=_TZ)), date(2026, 12, 9))
+
+# 归档里的快照也不能再出现「涨跌停日期比指数新一天」这种自相矛盾（12-09 那份已修正）
+_ls = json.loads((SRC.parent / "cache" / "snap_20261209.json").read_text(encoding="utf-8")) \
+    if (SRC.parent / "cache" / "snap_20261209.json").exists() else None
+if _ls:
+    check("12-09 快照：涨停日期不再领先指数",
+          _ls["limits"]["date"] <= "20261208", True)
+    check("12-09 快照：stale_days 与日期一致",
+          (_ls["limits"]["date"], _ls["limits"]["stale_days"]), ("20261208", 1))
 
 print()
 print("=" * 64)

@@ -12,13 +12,13 @@
   "margin_ok": true,
   "list_ok": true,
   "limits": {
-    "date": "20261209",
+    "date": "20261208",
     "zt": 108,
     "dt": 4,
     "tried": [
       "2026-12-09"
     ],
-    "stale_days": 0
+    "stale_days": 1
   },
   "breadth": {
     "ma20_pct": 59.5,
