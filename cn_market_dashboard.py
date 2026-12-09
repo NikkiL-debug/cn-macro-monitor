@@ -1601,31 +1601,30 @@ def rt_bar_html(q: dict, mode: str, lp: dict | None, ts: str) -> str:
 def rt_state(now: datetime) -> tuple[str | None, dict, dict | None]:
     """此刻该用哪种行情口径 -> (mode, quotes, limits)，mode ∈ {"live","close",None}。
 
-    必须是**纯判断、每次调用都重算**。st.fragment 每 60s 只重跑自己的函数体，
-    模块级变量冻结在页面加载那一刻；早先版本把口径判断放在模块级，结果页面从开盘
-    一直开到 15:00 之后时，in_session 变 False、fragment 直接 return，
-    行情条整条消失，而且永远不会自己变成「今日收盘」——只能手动刷新页面。
+    2026-12 修订：
+    1) 消除 15:01–15:04 与午休 11:31–12:59 的真空期：9:30 起即展示实时行情，
+       15:01 起无缝切到「今日收盘」，不再出现三点刚过行情条整条消失的情况。
+    2) 东财涨停池接口偶发抽风返回 None 时，不连带隐藏腾讯已拿到的指数收盘价；
+       仅当涨停池明确返回非今日日期时，才按节假日休市兜底隐藏。
     """
     if now.weekday() >= 5:
         return None, {}, None
-    if in_session(now):
-        q = fetch_rt_quotes()
-        if not q:
-            return None, {}, None
-        lp = fetch_rt_limits()
-        # 节假日兜底：涨停池给的日期不是今天，说明今天没开盘
-        # （腾讯此时返回的是上一交易日的快照，当「实时」展示就是假的）。
-        if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
-            return None, {}, None
-        return "live", q, lp
     hm = now.hour * 100 + now.minute
-    if hm >= 1505:
-        # 15:00 收盘集合竞价结束后，腾讯返回的就是官方收盘价。
-        # 用涨停池日期确认今天真的是交易日——节假日那天拿到的仍是上一交易日收盘。
-        q, lp = fetch_rt_quotes(), fetch_rt_limits()
-        if q and lp and lp.get("date") == now.strftime("%Y%m%d"):
-            return "close", q, lp
-    return None, {}, None
+    if hm < 930:
+        return None, {}, None
+
+    q = fetch_rt_quotes()
+    if not q:
+        return None, {}, None
+    lp = fetch_rt_limits()
+    # 节假日兜底：涨停池给的日期不是今天，说明今天没开盘
+    # （腾讯此时返回的是上一交易日的快照，当「实时」展示就是假的）。
+    if lp and lp.get("date") and lp["date"] != now.strftime("%Y%m%d"):
+        return None, {}, None
+
+    if hm <= 1500:
+        return "live", q, lp
+    return "close", q, lp
 
 
 _now_rt = datetime.now(CN_TZ)
