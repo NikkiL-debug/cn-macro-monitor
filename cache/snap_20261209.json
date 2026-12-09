@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-09 06:28:03",
+  "fetched_at": "2026-12-09 08:02:18",
   "index_ok": {
     "hs300": true,
     "zz500": true,
@@ -28,7 +28,7 @@
     "tried": 200,
     "ok": 200,
     "as_of": "2026-12-08",
-    "elapsed": 43.2
+    "elapsed": 46.4
   },
   "done": true
 }
