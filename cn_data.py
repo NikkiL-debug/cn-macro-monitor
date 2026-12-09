@@ -467,8 +467,57 @@ def build_snapshot(breadth_n: int = 200) -> dict:
     return snap
 
 
+def refresh_margin_only() -> dict | None:
+    """盘前 09:10 轻量任务：仅重拉两融 CSV，不重跑 200 只个股广度。
+
+    关键约束：
+    1) 绝不生成当日新的 snap_YYYYMMDD.json，也不改原快照的 fetched_at——
+       否则 09:10 盘前就会把「今天」写进 _hist_dates()，导致看板误判今天已有收盘快照。
+    2) 只更新 cache/margin.csv，并在原最新快照里记录 margin_refreshed_at；
+       看板的 _HIST_SIG 监听了 margin.csv 的 mtime，刷新后会自动重算尾部 5 天状态。
+    """
+    m = fetch_margin()
+    if m is None or m.empty:
+        return None
+    m.to_csv(CACHE / "margin.csv", index=False)
+
+    now_s = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    snap = load_latest_snapshot()
+    snap_file = None
+    if snap and snap.get("snapshot_file"):
+        snap_file = snap["snapshot_file"]
+        p = CACHE / snap_file
+        if p.exists():
+            snap_to_save = {k: v for k, v in snap.items() if k != "snapshot_file"}
+            snap_to_save["margin_ok"] = True
+            snap_to_save["margin_refreshed_at"] = now_s
+            try:
+                p.write_text(json.dumps(snap_to_save, ensure_ascii=False, indent=2, default=str),
+                             encoding="utf-8")
+            except Exception:
+                pass
+
+    return {
+        "margin_ok": True,
+        "margin_as_of": m["date"].max().date().isoformat(),
+        "rows": int(len(m)),
+        "refreshed_at": now_s,
+        "snapshot_file": snap_file,
+    }
+
+
 if __name__ == "__main__":
+    import sys
+
     t0 = time.time()
-    s = build_snapshot()
-    print(json.dumps({k: v for k, v in s.items() if k != "zt_pool"}, ensure_ascii=False, indent=2, default=str)[:2200])
-    print(f"\n总耗时 {time.time()-t0:.1f}s")
+    if "--margin-only" in sys.argv:
+        res = refresh_margin_only()
+        if not res:
+            print("ERROR: fetch_margin() 返回为空，未更新 cache/margin.csv", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print(f"\n两融轻量刷新完成，总耗时 {time.time()-t0:.1f}s")
+    else:
+        s = build_snapshot()
+        print(json.dumps({k: v for k, v in s.items() if k != "zt_pool"}, ensure_ascii=False, indent=2, default=str)[:2200])
+        print(f"\n总耗时 {time.time()-t0:.1f}s")

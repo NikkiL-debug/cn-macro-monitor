@@ -28,6 +28,11 @@ cn_market_dashboard.py — A 股宏观状态与杠杆情绪看板
 · 放量涨停加位置过滤：大级别反转第一天必然百股涨停 + 巨量，
   不再一律喊「兑现」，低位判启动、高位才判高潮。
 · 过期判定按工作日与发布时点，周末/周一早盘不再每周误报一次黄色警告。
+· 2026-12 指数持仓与盘前定纪律适配：
+  1) 行动条标签按时段动态切换（今日纪律 / 昨日纪律 / 明日纪律）；
+  2) 去掉盘中 60s 自动轮询，盘中不展示波动的涨跌停家数（仍保留节假日校验）；
+  3) decide() 文案全部改为「宽基 + 行业指数」低频纪律，去掉个股做T/止损与融资盘指令；
+  4) 新鲜度与两融滞后提示适配 09:10 盘前轻量补两融调度。
 """
 from __future__ import annotations
 
@@ -853,10 +858,10 @@ def decide(M: dict) -> dict:
             parts.append(f"5 日净买入 {fmt(rz5, ' 亿', 0, True)}")
         if rzbuy is not None:
             parts.append(f"融资买入占比 {fmt(rzbuy, '%')}")
-        title = "杠杆踩踏 → 停低吸、降融资仓、等跌停潮退去再谈抄底"
-        detail = ("；".join(parts) + "。A 股这种组合下第二天常有惯性低开，接飞刀胜率极低。"
-                  "先看跌停家数是否连续两天回落，再谈抄底。")
-        chips = [("停低吸", "red"), ("降融资仓", "red"), ("不接飞刀", "red")]
+        title = "市场杠杆踩踏 → 暂停低吸与加仓，防惯性杀跌，等跌停潮退去"
+        detail = ("；".join(parts) + "。A 股这种组合下第二天常有惯性低开，此时补仓胜率极低。"
+                  "守住宽基底仓不动，先看跌停家数是否连续两天回落，再考虑恢复低吸。")
+        chips = [("暂停低吸", "red"), ("防惯性杀跌", "red"), ("底仓不动", "amber")]
 
     elif _delev:
         # ---- 2. 被动去杠杆（跌停潮还没来，但融资盘已在强平）----
@@ -865,14 +870,14 @@ def decide(M: dict) -> dict:
         # 所以是「别用杠杆接」，不是「清仓」，也不该挂红灯喊「不接飞刀」。
         color = "#f59e0b"
         trig.append("deleverage")
-        title = "融资盘在强平区 → 别用杠杆抄底，分批不梭哈"
+        title = "场内融资盘在强平区 → 不急抄底，若加仓只做宽基分批、绝不一把梭"
         detail = (f"5 日累计融资净买入 {fmt(rz5, ' 亿', 0, True)}，已越过 "
                   f"{TH['rzjme5_out']['crit']:.0f} 亿的强平区"
                   + (f"；跌停 {dt} 家。" if dt is not None else "。")
                   + "2016 以来 5 次同类情形：后 20 日均值 +2.4%、胜率 50%，"
                   "但 20 日内回撤的 p10 达 -10.2%（基准 -7.5%）——平均是反弹，尾部更肥。"
-                  "所以这不是清仓信号，是「别加杠杆、别一次买满」。")
-        chips = [("不追加融资", "amber"), ("分批不梭哈", "amber"), ("盯 5 日流出收敛", "amber")]
+                  "不必恐慌割肉，但也别一次买满；拉长分批节奏，盯 5 日流出是否收敛。")
+        chips = [("不急抄底", "amber"), ("宽基分批", "amber"), ("盯流出收敛", "amber")]
 
     elif _lev_hot:
         # ---- 3. 杠杆过热（左侧风险）----
@@ -885,9 +890,10 @@ def decide(M: dict) -> dict:
             parts.append(f"融资买入占全A成交额 {fmt(rzbuy, '%')}（{_pct_s(M.get('rz_buy_pct'))}）")
         if rz5 is not None:
             parts.append(f"5 日净买入 {fmt(rz5, ' 亿', 0, True)}")
-        title = "杠杆过热 → 不新增融资、逐步降杠杆，涨不追"
-        detail = ("；".join(parts) + "。杠杆推到历史高位后，任何一次回撤都会被强制平仓放大。")
-        chips = [("禁新增融资", "red"), ("逐步降杠杆", "amber"), ("涨不追", "amber")]
+        title = "场内杠杆过热 → 暂停追高加仓，高弹性行业可逢高兑现一部分"
+        detail = ("；".join(parts) + "。场内杠杆推到历史高位后，任何一次回撤都会被强平盘放大。"
+                  "宽基底仓可继续持有，但暂停新增买入，高波动行业指数可逢高落袋一部分。")
+        chips = [("暂停追高", "red"), ("高弹行业减仓", "amber"), ("宽基守底仓", "amber")]
 
     elif _zt_high and _amt_hot:
         # ---- 4. 放量涨停：按位置分流（关键修订）----
@@ -900,24 +906,25 @@ def decide(M: dict) -> dict:
         _where_s = "、".join(_where) if _where else "位置数据缺失"
         if _pos == "low":
             color = "#10b981"
-            title = "放量突破 / 情绪启动 → 顺势试错，不逆势做空"
+            title = "放量突破 / 情绪启动 → 恢复定投或右侧加一笔宽基/主线行业，别卖飞"
             detail = (f"涨停 {zt} 家、全A成交额 {fmt(amt, 'x')} 20 日均值，同时 {_where_s} 仍在低位。"
                       "A 股大级别反转的第一天（2024-09-24、重要会议超预期后的首根阳线）"
                       "必然同时出现百股涨停 + 巨量——这是启动形态，不是派发。"
-                      "可小仓试错，止损设在这根阳线下方；真正的风险是把它当成顶卖飞主升浪。")
-            chips = [("小仓试错", "green"), ("不逆势做空", "green"), ("止损放阳线下方", "amber")]
+                      "对指数持仓来说，真正的风险是把它当成顶过早止盈卖飞主升浪；可恢复定投或右侧加一笔底仓。")
+            chips = [("恢复定投", "green"), ("右侧加底仓", "green"), ("别过早止盈", "amber")]
         elif _pos == "high":
             color = "#f59e0b"
-            title = "高位情绪高潮 → 兑现部分浮盈、别再追高"
+            title = "高位情绪高潮 → 高位行业指数兑现部分浮盈，暂停新开仓"
             detail = (f"涨停 {zt} 家、全A成交额 {fmt(amt, 'x')} 20 日均值，且 {_where_s} 已在偏高位置。"
-                      "同样的「百股涨停 + 巨量」，发生在高位才是派发特征，之后常见缩量回踩。")
-            chips = [("部分兑现", "amber"), ("不追高", "red"), ("留底仓", "green")]
+                      "同样的「百股涨停 + 巨量」，发生在高位才是派发特征，之后常见缩量回踩。"
+                      "宽基留底仓，涨幅大的行业 ETF 可先落袋一部分。")
+            chips = [("行业兑现浮盈", "amber"), ("暂停新开仓", "red"), ("宽基留底仓", "green")]
         else:
             color = "#f59e0b"
-            title = "放量情绪升温 → 不追高，等回踩确认"
+            title = "放量情绪升温 → 持有现有指数不追高，加仓等缩量回踩"
             detail = (f"涨停 {zt} 家、全A成交额 {fmt(amt, 'x')} 20 日均值，{_where_s} 处在中间位置——"
                       "既不是启动也不是高潮。这种位置追进去，容错率最低。")
-            chips = [("不追高", "amber"), ("持仓观察", "green"), ("等回踩", "amber")]
+            chips = [("持有不动", "green"), ("不追高", "amber"), ("等回踩再加", "amber")]
 
     elif _amt_hot and _pos == "high":
         # ---- 5. 高位放量、涨停不集中（唯一有派发风险的情形）----
@@ -931,12 +938,12 @@ def decide(M: dict) -> dict:
             _where.append(f"距一年高点 {fmt(dd, '%', 1, True)}")
         if ma60 is not None:
             _where.append(f"MA60 广度 {fmt(ma60, '%', 1)}")
-        title = "高位放量 → 情绪过热，兑现部分浮盈、别再追高"
+        title = "高位放量 → 情绪偏热，高弹性行业落袋一部分，宽基不追高"
         detail = (f"全A成交额 {fmt(amt, 'x')} 20 日均值，且{'、'.join(_where) or '位置偏高'}——"
                   f"这是「高位 + 放量」的组合。涨停只有 {zt if zt is not None else '—'} 家"
                   f"（高潮门槛 {TH['zt']['hot']} 家），说明量能不是普涨带来的，"
-                  "更像权重或题材单点发力。历史同类情形后 60 日偏负，兑现一部分比追高划算。")
-        chips = [("部分兑现", "amber"), ("不追高", "red"), ("留底仓", "green")]
+                  "更像权重或题材单点发力。历史同类情形后 60 日偏负，兑现一部分行业浮盈比追高划算。")
+        chips = [("高弹行业落袋", "amber"), ("不追高", "red"), ("留宽基底仓", "green")]
 
     elif level["valuation"] == "red":
         # ---- 6. 赔率偏薄 ----
@@ -949,12 +956,12 @@ def decide(M: dict) -> dict:
             _why.append(f"ERP 近 3 年 {_pct_s(erp_pct_3y)}")
         if pe_pct is not None and pe_pct >= TH["pe_pct"]["crit"]:
             _why.append(f"PE {_pct_s(pe_pct)}")
-        title = "赔率偏薄 → 禁加杠杆、只做 T 不加仓，把风险预算留给利率"
+        title = "赔率偏薄 → 暂停定投/网格加仓，守住底仓、把现金留给回撤"
         detail = ("；".join(_why) if _why else "估值分位偏薄") + \
                  f"。沪深300 ERP {fmt(M.get('erp'), '%', 2, True)}，" \
                  f"距近 3 年 20 分位只剩 {fmt(M.get('erp_gap_bp'), ' bp', 0, True)}。" \
-                 "估值不便宜时，赚的是盈利的钱不是估值的钱。"
-        chips = [("禁加杠杆", "red"), ("只做T不加仓", "amber"), ("留现金", "amber")]
+                 "估值不便宜时，赚的是盈利的钱不是估值的钱，新钱不如等回撤。"
+        chips = [("暂停定投加仓", "red"), ("守底仓", "amber"), ("留现金", "amber")]
 
     elif level["trend"] == "red":
         # ---- 7. 趋势转弱（趋势层现在只有广度一项判级）----
@@ -965,10 +972,10 @@ def decide(M: dict) -> dict:
             _why.append(f"MA60 广度 {fmt(ma60, '%', 1)}（红线 {TH['ma60']['crit']:.0f}%）")
         if ma20 is not None and ma20 <= TH["ma20"]["crit"]:
             _why.append(f"MA20 广度 {fmt(ma20, '%', 1)}（红线 {TH['ma20']['crit']:.0f}%）")
-        title = "趋势转弱 → 降仓位、停逆向低吸，等广度回到 40% 以上"
+        title = "趋势转弱 → 收缩高波行业仓位、暂停逆向加仓，等广度回到 40% 以上"
         detail = ("；".join(_why) if _why else "广度越线") + \
-                 "。A 股广度破位后通常还有二次探底，别用「跌多了」当买入理由。"
-        chips = [("降仓位", "red"), ("停低吸", "red"), ("等广度修复", "amber")]
+                 "。A 股广度破位后通常还有二次探底，别用「跌多了」当加仓理由，先守住宽基底仓。"
+        chips = [("缩高波行业", "red"), ("暂停逆向加仓", "red"), ("等广度修复", "amber")]
 
     elif _amt_dry:
         # ---- 8. 地量 ----
@@ -976,12 +983,12 @@ def decide(M: dict) -> dict:
         # 都高于全样本（+0.29% / +1.04%）。地量是下跌末端特征，不是风险信号。
         color = "#10b981"
         trig.append("amt_dry")
-        title = "地量区域 → 历史上这是底部区域，可分批建仓、不必割肉"
+        title = "地量区域 → 历史上偏底部区，可维持宽基定投/分批低吸，不必割肉"
         detail = (f"全A成交额只有 20 日均值的 {fmt(amt, 'x')}（地量线 {TH['amt_dry']['crit']:.2f}x）。"
                   "回测 2016 年以来：地量之后 20 日平均 +1.47%、60 日 +5.22%，"
                   "均高于全样本（+0.29% / +1.04%）。地量是多空双向衰竭，常出现在下跌末端。"
-                  "但别一把梭——缩量阴跌可以拖很久，分批建、等放量确认方向。")
-        chips = [("可分批建仓", "green"), ("不必割肉", "green"), ("别一把梭", "amber")]
+                  "但缩量阴跌可以拖很久，按定投或分批节奏买宽基，别一把梭。")
+        chips = [("宽基分批低吸", "green"), ("不必割肉", "green"), ("控制节奏", "amber")]
 
     elif n_unknown >= 1 and all(v == "unknown" for v in level.values()):
         # ---- 9. 核心数据全缺 ----
@@ -995,20 +1002,20 @@ def decide(M: dict) -> dict:
         # ---- 10. 数据不足（有缺失就不喊共振）----
         color = "#f59e0b"
         trig.append("data_gap")
-        title = f"{'、'.join(miss_layers) or '部分维度'}数据不足 → 维持仓位但禁用杠杆，先补齐数据"
+        title = f"{'、'.join(miss_layers) or '部分维度'}数据不足 → 维持现有仓位、暂停调仓，先补齐数据"
         detail = (f"共 {n_unknown}/{n_items} 个判定项缺失。"
                   "禁止把「看不见」当作「没问题」去加仓——这正是旧版会崩、也会误判的地方。")
-        chips = [("禁加杠杆", "red"), ("仓位不动", "amber"), ("待补数据", "amber")]
+        chips = [("暂停调仓", "red"), ("仓位不动", "amber"), ("待补数据", "amber")]
 
     elif all(v == "green" for v in level.values()):
         # ---- 11. 三层共振（要求零缺失）----
         color = "#10b981"
         trig.append("all_green")
-        title = "三层共振偏多 → 可持股待涨、适度提高仓位，但融资仍要克制"
+        title = "三层共振偏多 → 持股待涨，可适度提高宽基与主线行业仓位"
         detail = (f"杠杆温和（两融 {fmt(rzyezb, '%')}）、"
                   f"赔率偏厚（ERP {_pct_s(erp_pct)}、PE {_pct_s(pe_pct)}）、"
-                  f"趋势健康（MA60 广度 {fmt(ma60, '%', 1)}）。这是 A 股少见的舒适区。")
-        chips = [("可加仓", "green"), ("持股待涨", "green"), ("融资克制", "amber")]
+                  f"趋势健康（MA60 广度 {fmt(ma60, '%', 1)}）。这是 A 股少见的舒适区，顺势持有即可。")
+        chips = [("可提高仓位", "green"), ("持股待涨", "green"), ("顺势持有", "green")]
 
     else:
         # ---- 12. 结构分化：按「极端程度」给方向，而不是一律喊减配 ----
@@ -1036,7 +1043,7 @@ def decide(M: dict) -> dict:
         }.get(_ds, "红利数据缺失，无法判断资金去向。")
 
         if _crowded:
-            title = "微盘拥挤 → 防回撤，别在微盘上再加仓"
+            title = "微盘拥挤 → 防风格切换回撤，中小盘/主题行业落袋一部分、别再加仓"
             detail = (f"微盘（中证2000）近 20 日相对沪深300 {_m_txt}，已进入拥挤区"
                       f"（≥{TH['micro20']['hi_warn']:.0f}%）；小盘（中证1000）{_s_txt}。{_flow}"
                       "回测 2016 年以来：微盘相对强度 ≥+9% 之后 60 日平均 -1.71%"
@@ -1045,7 +1052,7 @@ def decide(M: dict) -> dict:
             chips = [("微盘拥挤", "amber"), ("落袋一部分", "amber"), ("别加仓", "red")]
 
         elif _weak:
-            title = "小盘已过度跑输 → 别追跌，历史上这是均值回复区"
+            title = "小盘已过度跑输 → 别在底部割中小盘，历史上这是均值回复区"
             detail = (f"中证1000 近 20 日相对沪深300 {_s_txt}，微盘（中证2000）相对 {_m_txt}，"
                       f"已进入极端区（小盘 ≤{TH['style20']['crit']:.0f}% 或微盘 ≤"
                       f"{TH['micro20']['lo_crit']:.0f}%）。{_flow}"
@@ -1077,15 +1084,15 @@ def decide(M: dict) -> dict:
             chips = [("中性仓位", "amber"), ("不押单一风格", "amber"), ("等方向一致", "amber")]
 
         else:
-            title = "结构分化 → 维持中性仓位，别用杠杆赌方向"
+            title = "结构分化 → 维持中性仓位，宽基为主、不重仓押单一风格"
             detail = ("大小盘/微盘相对强度数据缺失，无法判断结构；"
                       "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最紧迫的那条线。")
-            chips = [("中性仓位", "amber"), ("等数据补齐", "amber"), ("别加杠杆", "amber")]
+            chips = [("中性仓位", "amber"), ("宽基为主", "green"), ("等数据补齐", "amber")]
 
     # ---- 黄灯不触发强制动作，但必须被看见 ----
     if level["leverage"] == "yellow":
         if rzyezb is not None and rzyezb >= TH["rzyezb"]["warn"]:
-            cautions.append(f"杠杆偏热（两融 {fmt(rzyezb, '%')} · {_pct_s(M.get('rzyezb_pct'))}），不新增融资")
+            cautions.append(f"场内杠杆偏热（两融 {fmt(rzyezb, '%')} · {_pct_s(M.get('rzyezb_pct'))}），追高需克制")
         elif rzbuy is not None and rzbuy >= TH["rz_buy"]["warn"]:
             cautions.append(f"融资买入占比 {fmt(rzbuy, '%')}，短线情绪偏热")
         elif rz5 is not None and rz5 >= TH["rzjme5"]["warn"]:
@@ -1539,10 +1546,10 @@ def fetch_rt_quotes() -> dict:
     return {}
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_rt_limits() -> dict | None:
-    """当日涨跌停家数。TTL 给到 120s 而不是 60s：东财 push2ex 会间歇性抽风，
-    页面开着时每 60s 打两次请求，一天下来几百次，没必要——涨停家数一分钟内变化不大。
+    """当日涨跌停家数（TTL 15 分钟）。盘前/低频指数持仓无需高频轮询东财接口，
+    这里仅用于校验今日是否为交易日，以及 15:05 收盘后展示官方收盘涨跌停家数。
     """
     try:
         lp = D.fetch_limit_pools(back=1)
@@ -1581,11 +1588,9 @@ def rt_bar_html(q: dict, mode: str, lp: dict | None, ts: str) -> str:
         # 会误读成地量。所以盘中只报累计额，倍数交给收盘后的判级去算。
         _sfx = "（盘中累计）" if mode == "live" else ""
         meta.append(f'全A成交额 <b>{q[RT_CODES["all_a"]]["amount_yi"]:,.0f} 亿</b>{_sfx}')
-    if lp and lp.get("zt") is not None:
-        # 同理：涨停≥100 / 跌停≥60 是**收盘**经验阈值，盘中家数还在变（跌停常被撬板，
-        # 盘中数往往高于收盘数），所以盘中不并列阈值，只报家数。
-        _lsfx = "（盘中，还在变）" if mode == "live" else ""
-        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>{_lsfx}')
+    if mode == "close" and lp and lp.get("zt") is not None:
+        # 盘中涨跌停家数波动大（跌停常被撬板），指数持仓不需要看；仅在收盘后展示官方收盘家数。
+        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>')
     meta.append(ts)
     tag = "实时" if mode == "live" else "今日收盘"
     tail = "仅展示，判级仍用收盘口径" if mode == "live" else "已收盘，判级仍用快照口径"
@@ -1627,18 +1632,15 @@ _now_rt = datetime.now(CN_TZ)
 _rt_mode, _rt_q, _rt_lp = rt_state(_now_rt)
 
 
-@st.fragment(run_every=60)
 def render_realtime() -> None:
-    """顶部行情条：盘中每 60s 重跑一次，15:00 后自动切成「今日收盘」。
+    """顶部行情条：仅在页面加载/刷新时拉取一次，不做盘中 60s 后台轮询。
 
-    只重跑这一小块，不动整页，所以不会连带重算三层判级。
+    指数持仓以盘前定纪律为主，去掉后台轮询可避免页面挂着时反复请求东财/腾讯接口。
     """
-    now = datetime.now(CN_TZ)
-    mode, q, lp = rt_state(now)
-    if not mode:
+    if not _rt_mode:
         return
-    ts = now.strftime("%H:%M:%S") if mode == "live" else now.strftime("%H:%M")
-    st.markdown(rt_bar_html(q, mode, lp, ts), unsafe_allow_html=True)
+    ts = _now_rt.strftime("%H:%M:%S") if _rt_mode == "live" else _now_rt.strftime("%H:%M")
+    st.markdown(rt_bar_html(_rt_q, _rt_mode, _rt_lp, ts), unsafe_allow_html=True)
 
 
 # =========================================================
@@ -1661,7 +1663,7 @@ def _prev_weekday(d: date) -> date:
 def expected_snapshot_date(now: datetime) -> date:
     """「此刻应该已经有哪天的快照」。
 
-    Actions 在工作日 19:20 / 21:10 各跑一次，所以 20:00 之后应当已有当日快照；
+    Actions 在工作日 09:10（盘前补两融）/ 19:20 / 21:10 运行，所以 20:00 之后应当已有当日快照；
     更早的时段（含周一早盘、整个周末）应当有的是上一工作日的快照。
     旧版用「快照年龄 > 30 小时」，于是每周日、每周一早盘必然挂一条黄色过期警告，
     而它其实一点问题都没有。节假日仍可能误报——文案里已注明。
@@ -1768,7 +1770,7 @@ if _stale:
     st.markdown(
         f'<div class="stale-bar">⚠ 快照停在 <b>{_fetch_at}</b>，落后应到快照 '
         f'<b>{_lag_days} 个工作日</b> · {_lim_note} · '
-        f'Actions 应在工作日 19:20 / 21:10 各更新一次；若这几天是法定节假日则属正常</div>',
+        f'Actions 应在工作日 09:10（补两融）/ 19:20 / 21:10 更新；若这几天是法定节假日则属正常</div>',
         unsafe_allow_html=True,
     )
 elif _lag_soft:
@@ -1799,14 +1801,28 @@ elif _asof_gap:
 if _mg_lag is not None and _mg_lag >= 1:
     st.markdown(
         f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 天）——'
-        f'杠杆层用的是前一交易日口径，其余指标为最新收盘</div>',
+        f'交易所两融于次日 08:30–09:00 公布，Actions 09:10 轻量任务会自动补齐；在此之前杠杆层用前一交易日口径</div>',
         unsafe_allow_html=True,
     )
+
+
+def action_tag_label(now: datetime, idx_asof: date | None, rt_mode: str | None) -> str:
+    """按时段与快照日期动态标明纪律适用窗口，避免盘后/晚间语义错位。"""
+    if idx_asof is not None and idx_asof >= now.date():
+        return "明日纪律（今收定调）"
+    if rt_mode == "close":
+        return "昨日纪律（待今收快照）"
+    if now.weekday() >= 5:
+        return "下交易日纪律（上收定调）"
+    return "今日纪律（昨收定调）"
+
+
+_act_tag = action_tag_label(now_cn, _idx_asof, _rt_mode)
 
 # --- 行动条：由 decide() 统一生成，文案与触发源严格对应 ---
 st.markdown(
     f'<div class="action-bar" style="--act:{DEC["color"]};">'
-    f'<div class="act-left"><span class="act-tag">今日操作</span>'
+    f'<div class="act-left"><span class="act-tag">{_act_tag}</span>'
     f'<span class="act-title">{DEC["title"]}</span></div>'
     f'<div class="act-chips">'
     + "".join(f'<span class="chip {c}">{t}</span>' for t, c in DEC["chips"]) +
