@@ -95,6 +95,15 @@ INDEX_CODES = {"hs300": "000300", "zz500": "000905", "zz1000": "000852",
 INDEX_NAMES = {"hs300": "沪深300", "zz500": "中证500", "zz1000": "中证1000",
                "all_a": "中证全指", "zz2000": "中证2000", "div": "中证红利"}
 
+# 中证一级行业（10 个）——板块维度只做「结构观察」，绝不进三层判级。
+# 选它而不是申万一级（31 个）的原因：同一套 index-perf 接口就能拿到 2016 起的
+# close/pe/amount，零新依赖、零反爬；申万官网反爬、东财 push2 从本机取不到（实测空返回）。
+SECTOR_CODES = {
+    "000928": "能源", "000929": "材料", "000930": "工业", "000931": "可选消费",
+    "000932": "主要消费", "000933": "医药卫生", "000934": "金融地产",
+    "000935": "信息技术", "000936": "电信业务", "000937": "公用事业",
+}
+
 
 def fetch_index_history(code: str, start: str = "20160101", end: str | None = None) -> pd.DataFrame | None:
     """返回 DataFrame[date, close, pe, amount]。中证官网的 `peg` 字段即滚动市盈率。"""
@@ -455,6 +464,15 @@ def build_snapshot(breadth_n: int = 200) -> dict:
     snap["list_ok"] = lst is not None and not lst.empty
 
     snap["limits"] = fetch_limit_pools()
+
+    # 中证一级行业：板块结构观察用。缺一两个不影响主判级，所以只记录 ok 状态。
+    sec_ok = {}
+    for code in SECTOR_CODES:
+        df = fetch_index_history(code)
+        sec_ok[code] = df is not None and not df.empty
+        if sec_ok[code]:
+            df.to_csv(CACHE / f"sec_{code}.csv", index=False)
+    snap["sector_ok"] = sec_ok
 
     if lst is not None and not lst.empty:
         top = lst.nlargest(min(breadth_n, len(lst)), "nmc")

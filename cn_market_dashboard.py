@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 
 import json
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -392,6 +393,8 @@ def load_data(force_refresh: bool = False) -> dict:
         "idx": idx,
         "y10": _read_csv("cn10y"),
         "margin": _read_csv("margin"),
+        # 中证一级行业：只给「板块结构」那块用，不进判级
+        "sector": {c: _read_csv(f"sec_{c}") for c in D.SECTOR_CODES},
     }
 
 
@@ -634,6 +637,117 @@ def build_deltas(idx: dict, mg, M: dict) -> dict:
     # --- 趋势层 ---
     # 均线广度没有历史序列，靠快照归档（见 _hist_val_delta），不在这里算。
     return out
+
+
+# ---- 板块结构：中证一级行业的横截面读数（只观察，绝不判级）----
+def sector_table(sec: dict, idx: dict, names: dict) -> tuple[list, dict]:
+    """中证一级行业横截面：相对强度 / 成交额份额 / 估值分位 / 位置。
+
+    **刻意不进 decide()**，理由和成交额、大小盘被移出判级一样：行业相对强度是
+    均值回复的（20 日强的行业，后 20 日往往跑输），拿它判方向会给出反向指令。
+    这块只回答两个它答得准的问题：
+      1) 钱在往哪去 —— 20 / 60 日相对沪深300 的强弱（**只展示，不做买卖结论**）
+      2) 哪里挤了 —— 成交额份额处在自己近一年的什么分位（拥挤度才是真有信号的那列）
+
+    份额用「占 10 个行业合计」而不是「占全A」：中证一级行业指数的成分只覆盖沪深
+    部分样本，10 个加起来约当全 A 成交额的 47%，用全A 做分母会让每个数字都偏小，
+    且"前 3 合计"永远到不了 60% 这种直觉阈值。
+
+    返回 (rows, meta)。rows 按份额降序；meta 里是前 3 行业合计份额及其近一年分位。
+    """
+    hs = (idx or {}).get("hs300")
+    if hs is None or hs.empty:
+        return [], {}
+    base = hs.set_index("date")["close"].astype(float)
+
+    amts = {}
+    for c, df in (sec or {}).items():
+        if df is not None and not df.empty and "amount" in df.columns:
+            amts[c] = df.set_index("date")["amount"].astype(float)
+
+    rows = []
+    for c, name in names.items():
+        df = (sec or {}).get(c)
+        if df is None or df.empty:
+            continue
+        s = df.set_index("date")
+        px = s["close"].astype(float)
+        rel20 = rel60 = None
+        j = pd.concat([px.rename("px"), base.rename("base")], axis=1, sort=False).dropna()
+        if len(j) > 61:
+            r = j["px"] / j["base"]
+            rel20 = float((r.iloc[-1] / r.iloc[-21] - 1) * 100)
+            rel60 = float((r.iloc[-1] / r.iloc[-61] - 1) * 100)
+        pe_pct = None
+        if "pe" in s.columns:
+            pp = s["pe"].astype(float)
+            pp = pp[pp > 0].dropna()
+            if len(pp) > 250:
+                pe_pct = float((pp <= pp.iloc[-1]).mean() * 100)
+        dd250 = (float((px.iloc[-1] / px.tail(250).max() - 1) * 100)
+                 if len(px) >= 60 else None)
+        rows.append({"code": c, "name": name, "rel20": rel20, "rel60": rel60,
+                     "share": None, "share_pct": None,
+                     "pe_pct": pe_pct, "dd250": dd250})
+
+    meta = {}
+    if amts:
+        wide = pd.concat(amts, axis=1)
+        ssum = wide.sum(axis=1, min_count=1)
+        sh = wide.div(ssum, axis=0) * 100
+        # 前 3 合计：按行排序取最大的三个，比 apply(axis=1) 快两个数量级
+        arr = np.sort(sh.to_numpy(dtype=float), axis=1)
+        t3 = pd.Series(np.nansum(arr[:, -3:], axis=1), index=sh.index).dropna()
+        if not t3.empty:
+            meta["top3"] = float(t3.iloc[-1])
+            w = t3.tail(250)
+            meta["top3_pct"] = float((w <= meta["top3"]).mean() * 100) if len(w) >= 60 else None
+        for r in rows:
+            if r["code"] not in amts:
+                continue
+            one = (amts[r["code"]] / ssum * 100).dropna()
+            if one.empty:
+                continue
+            r["share"] = float(one.iloc[-1])
+            w = one.tail(250)
+            r["share_pct"] = float((w <= r["share"]).mean() * 100) if len(w) >= 60 else None
+    rows.sort(key=lambda r: -(r["share"] or 0))
+    return rows, meta
+
+
+def sector_rows_html(rows: list) -> str:
+    """板块表行。两种颜色语义必须分开，否则一眼读不出重点：
+
+    · 相对强度 = **行情色**（红涨绿跌，它本质是涨跌幅）；
+    · 份额分位 / PE 分位 = **风险色**（越极端越红，它是拥挤度/贵）。
+    """
+    def _rel(v):
+        if v is None:
+            return '<td class="mono" style="color:#64748b;text-align:right">—</td>'
+        col = "#d92b2b" if v > 0 else ("#128a3f" if v < 0 else "#94a3b8")
+        return f'<td class="mono" style="color:{col};text-align:right">{v:+.1f}%</td>'
+
+    def _risk(v, hi=95, mid=85):
+        if v is None:
+            return '<td class="mono" style="color:#64748b;text-align:right">—</td>'
+        cls = "b-crit" if v >= hi else ("b-tight" if v >= mid else "")
+        return f'<td class="mono {cls}" style="text-align:right">{v:.0f}</td>'
+
+    out = []
+    for r in rows:
+        out.append(
+            f'<tr><td>{r["name"]}</td>'
+            f'<td class="mono" style="text-align:right">{r["share"]:.1f}%</td>'
+            f'{_risk(r["share_pct"])}'
+            f'{_rel(r["rel20"])}'
+            f'{_rel(r["rel60"])}'
+            f'{_risk(r["pe_pct"], 85, 70)}'
+            f'<td class="mono" style="text-align:right">{r["dd250"]:+.0f}%</td></tr>'
+            if r["share"] is not None else
+            f'<tr><td>{r["name"]}</td><td colspan="6" '
+            f'style="color:#64748b">数据缺失</td></tr>'
+        )
+    return "".join(out)
 
 
 def _hist_val_delta(hist: list, field: str, n: int):
@@ -1138,6 +1252,7 @@ def decide(M: dict) -> dict:
 data = load_data()
 snap = data["snap"]
 idx, y10_df, mg = data["idx"], data["y10"], data["margin"]
+SEC = data.get("sector") or {}
 
 def div_state(v) -> str | None:
     """红利相对强度的三分档：|x| < band 只算噪声。
@@ -2269,6 +2384,56 @@ st.markdown(
     + '</div>',
     unsafe_allow_html=True,
 )
+
+
+# =========================================================
+# 10b. 板块结构（中证一级行业）——只观察，不判级
+# =========================================================
+# 为什么不并进三层：行业相对强度和大小盘/微盘是同一个毛病 —— 均值回复。
+# 20 日最强的行业，后 20 日往往跑输；拿它判方向会给出反向指令。
+# 所以这块只回答两个它答得准的问题：钱在往哪去、哪里挤了（拥挤度那列才有信号）。
+SEC_ROWS, SEC_META = sector_table(SEC, idx, D.SECTOR_CODES)
+
+if SEC_ROWS:
+    _sec_asof = max((df["date"].iloc[-1].date() for df in SEC.values()
+                     if df is not None and not df.empty), default=None)
+    _hot = [r for r in SEC_ROWS if (r["share_pct"] or 0) >= 95]
+    _lead = max(SEC_ROWS, key=lambda r: r["rel20"] if r["rel20"] is not None else -1e9)
+    _lag = min(SEC_ROWS, key=lambda r: r["rel20"] if r["rel20"] is not None else 1e9)
+    _t3, _t3p = SEC_META.get("top3"), SEC_META.get("top3_pct")
+
+    _conc = ""
+    if _t3 is not None and _t3p is not None:
+        _conc = (f'前 3 行业合计成交额 <b>{_t3:.1f}%</b>（近一年 {_t3p:.0f} 分位）'
+                 + ("，资金集中度偏高" if _t3p >= 85 else "，集中度正常"))
+
+    st.markdown(
+        '<div class="buf-wrap"><div class="buf-title">'
+        f'板块结构 · 中证一级行业（10 个） · as-of {_sec_asof} '
+        '｜ 只描述结构，不给买卖结论</div>'
+        '<table class="buf"><thead><tr>'
+        '<th>行业</th><th style="text-align:right">份额</th>'
+        '<th style="text-align:right">分位</th>'
+        '<th style="text-align:right">20日</th><th style="text-align:right">60日</th>'
+        '<th style="text-align:right">PE分位</th><th style="text-align:right">距高点</th>'
+        '</tr></thead>'
+        f'<tbody>{sector_rows_html(SEC_ROWS)}</tbody></table>'
+        + (f'<div class="note" style="margin:6px 0 0 2px;">{_conc}</div>' if _conc else "")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    _hot_txt = ("；".join(f"{r['name']} {r['share']:.1f}%（{r['share_pct']:.0f} 分位）"
+                          for r in sorted(_hot, key=lambda r: -(r["share_pct"] or 0))[:3])
+                if _hot else "没有行业处在近一年最挤的 5% 以内")
+    st.caption(
+        f"**钱在往哪去**：20 日相对沪深300 最强 {_lead['name']} "
+        f"{_lead['rel20']:+.1f}%、最弱 {_lag['name']} {_lag['rel20']:+.1f}%。"
+        f"**哪里挤了**：{_hot_txt}。"
+        "**怎么读**：份额分位是「该行业成交额份额在自己近一年里的位置」，"
+        "≥95 表示资金明显向它集中；相对强度只用来确认方向，**别当买入信号**——"
+        "行业相对强弱和大小盘一样是均值回复的，追最强的那两个往往买在阶段顶。"
+    )
 
 
 # =========================================================

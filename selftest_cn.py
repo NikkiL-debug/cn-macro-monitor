@@ -20,6 +20,7 @@ import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
@@ -29,7 +30,7 @@ WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "wo
               "parse_tencent_quote", "in_session", "rt_bar_html", "rt_state",
               "diff_snapshots", "detect_state_transitions", "_noise_masks", "_dir_of",
               "fmt_dir", "join_deltas", "delta_n", "pct_rank_series", "_hist_val_delta",
-              "hist_known_layers",
+              "hist_known_layers", "sector_table", "sector_rows_html",
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
@@ -47,7 +48,7 @@ for node in tree.body:
                 body_nodes.append(node)
 
 mod = ast.Module(body=body_nodes, type_ignores=[])
-ns: dict = {"pd": pd, "date": date, "datetime": datetime, "timedelta": timedelta}
+ns: dict = {"pd": pd, "np": np, "date": date, "datetime": datetime, "timedelta": timedelta}
 exec(compile(mod, "<extract>", "exec"), ns)
 
 missing = WANT_FUNCS - set(ns)
@@ -385,7 +386,8 @@ check("不再说行话「重结构轻指数」", "重结构轻指数" in r["titl
 
 r = decide(mk(style20=-12.0, micro20=-15.0, ma60=48.0))
 check("双弱且到极端 -> 仍走 mixed_large", "mixed_large" in r["triggers"], True)
-check_true("极端弱时标题说「别追跌」", "别追跌" in r["title"])
+check_true("极端弱时标题说「别在底部割」（2026-12 改文案：指数持仓不看个股止损）",
+           "别在底部割" in r["title"])
 check_true("标题/说明点出「均值回复」", "均值回复" in (r["title"] + r["detail"]))
 check("极端弱时 chips 不出现「减配」", any("减配" in c[0] for c in r["chips"]), False)
 
@@ -488,10 +490,12 @@ check_true("涨用 up 类（红涨）", 'class="up"' in _h_close)
 check_true("成交额已换算成亿元", "14,889 亿" in _h_close)
 check_true("涨停家数带进条里", "涨停 <b>108</b>" in _h_close)
 check("空报价不崩", rb({}, "close", None, "15:36") != "", True)
-# 盘中：成交额是当日累计、涨跌停还在变，必须自己标出来，否则会被当成收盘口径读
+# 盘中：成交额是当日累计，必须自己标出来，否则会被当成收盘口径读。
+# 2026-12 修订：盘中不再展示涨跌停家数（跌停常被撬板、波动大，指数持仓不需要看），
+# 只在收盘后展示官方收盘数。
 check_true("盘中成交额标「盘中累计」", "盘中累计" in _h_live)
 check("收盘口径不标「盘中累计」", "盘中累计" in _h_close, False)
-check_true("盘中涨跌停标「还在变」", "还在变" in _h_live)
+check("盘中不展示涨跌停家数", "涨停" in _h_live, False)
 
 print()
 print("=" * 64)
@@ -504,9 +508,13 @@ check("周六 10:00 -> None", rs(datetime(2026, 12, 5, 10, 0))[0], None)
 check("周日 10:00 -> None", rs(datetime(2026, 12, 6, 10, 0))[0], None)
 check("09:29 未开盘 -> None", rs(datetime(2026, 12, 8, 9, 29))[0], None)
 check("10:30 -> live", rs(datetime(2026, 12, 8, 10, 30))[0], "live")
-check("午休 12:00 -> None", rs(datetime(2026, 12, 8, 12, 0))[0], None)
+# 2026-12 修订：午休不再整条消失（11:31–12:59 保持显示 11:30 的最后一笔），
+# 15:00 之后直接给「今日收盘」，不再等 15:05 的定盘价——收盘价 15:00 就定了。
+check("午休 12:00 -> live（保持显示上午最后一笔，不再整条消失）",
+      rs(datetime(2026, 12, 8, 12, 0))[0], "live")
 check("15:00 收盘竞价 -> live", rs(datetime(2026, 12, 8, 15, 0))[0], "live")
-check("15:04 -> None（还没定盘价）", rs(datetime(2026, 12, 8, 15, 4))[0], None)
+check("15:04 -> close（收盘价已定，直接给收盘口径）",
+      rs(datetime(2026, 12, 8, 15, 4))[0], "close")
 check("15:05 -> close", rs(datetime(2026, 12, 8, 15, 5))[0], "close")
 check("20:00 -> close", rs(datetime(2026, 12, 8, 20, 0))[0], "close")
 check("live 模式带回报价", bool(rs(datetime(2026, 12, 8, 10, 30))[1]), True)
@@ -755,6 +763,49 @@ if _ls:
           _ls["limits"]["date"] <= "20261208", True)
     check("12-09 快照：stale_days 与日期一致",
           (_ls["limits"]["date"], _ls["limits"]["stale_days"]), ("20261208", 1))
+
+print()
+print("=" * 64)
+print("[21] 板块结构：横截面读数只观察、不判级")
+print("=" * 64)
+# 造两条走势相反的行业 + 一条基准：A 涨得比基准快，B 跌。
+_d = pd.date_range("2024-01-01", periods=300, freq="B")
+_base = pd.DataFrame({"date": _d, "close": np.linspace(100, 110, 300)})
+_sec = {
+    "A": pd.DataFrame({"date": _d, "close": np.linspace(100, 120, 300),
+                       "pe": np.linspace(10, 30, 300), "amount": np.full(300, 100.0)}),
+    "B": pd.DataFrame({"date": _d, "close": np.linspace(100, 80, 300),
+                       "pe": np.linspace(40, 20, 300), "amount": np.full(300, 300.0)}),
+}
+_st = ns["sector_table"]
+_rows, _meta = _st(_sec, {"hs300": _base}, {"A": "甲", "B": "乙"})
+check("两只行业都算出来", len(_rows), 2)
+check("份额按「占行业合计」而非占全A（合计 100%）",
+      round(sum(r["share"] for r in _rows), 1), 100.0)
+_by = {r["name"]: r for r in _rows}
+check_true("跑赢基准的行业 20 日相对为正", _by["甲"]["rel20"] > 0)
+check_true("跑输基准的行业 20 日相对为负", _by["乙"]["rel20"] < 0)
+check("PE 分位：末值最高 -> 100", round(_by["甲"]["pe_pct"]), 100)
+check("PE 分位：末值最低 -> 0", round(_by["乙"]["pe_pct"]), 0)
+check("份额大的排前面", _rows[0]["name"], "乙")
+check("基准缺失 -> 空表（不崩）", _st(_sec, {}, {"A": "甲"}), ([], {}))
+check("单只行业缺失 -> 跳过它", len(_st({"A": _sec["A"]}, {"hs300": _base},
+                                        {"A": "甲", "B": "乙"})[0]), 1)
+
+_sh = ns["sector_rows_html"]
+_html = _sh(_rows)
+check_true("相对强度用行情色：正=红 #d92b2b", "#d92b2b" in _html)
+check_true("相对强度用行情色：负=绿 #128a3f", "#128a3f" in _html)
+check_true("拥挤度极值标红（b-crit）", "b-crit" in _sh([{**_rows[0], "share_pct": 99}]))
+check_true("拥挤度中等标黄（b-tight）", "b-tight" in _sh([{**_rows[0], "share_pct": 88}]))
+check_true("缺失行不崩", "数据缺失" in _sh([{"name": "丙", "share": None}]))
+check("板块不进判级：G_KEYS 里没有行业项",
+      any("sector" in k or "sec_" in k for k in ns["G_KEYS"]), False)
+
+import cn_data as _D2  # noqa: E402
+check("中证一级行业 10 个", len(_D2.SECTOR_CODES), 10)
+_missing = [c for c in _D2.SECTOR_CODES if not (SRC.parent / "cache" / f"sec_{c}.csv").exists()]
+check("10 个行业的 CSV 都已落盘", _missing, [])
 
 print()
 print("=" * 64)

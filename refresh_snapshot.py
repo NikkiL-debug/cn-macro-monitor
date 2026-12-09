@@ -62,6 +62,14 @@ def main() -> int:
         if not idx_ok.get(_k):
             print(f"  WARN  指数 {_k} 缺失 —— {_what} 将置灰")
 
+    # 中证一级行业（板块结构块）：缺了只让那一块置灰，不影响三层判级，所以只告警
+    _sec = snap.get("sector_ok") or {}
+    _sec_bad = [c for c, v in _sec.items() if not v]
+    if _sec_bad:
+        print(f"  WARN  行业指数缺失 {len(_sec_bad)}/{len(_sec)} —— 板块结构块会缺行")
+    else:
+        print(f"  OK    行业指数 {len(_sec)}/{len(_sec)}")
+
     print("=" * 56)
     print(f"快照完成，耗时 {el:.1f}s")
     print(f"  指数 as-of     {idx_ok}")
