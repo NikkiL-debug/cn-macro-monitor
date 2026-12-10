@@ -1,30 +1,34 @@
 name: Daily CN snapshot
 
-# 每天跑三次（两次全量 + 一次盘前轻量兜底）：
-#   15:00 收盘  → 涨跌停池/指数收盘价即可用
-#   ~17:30     → 中债 10Y 当日曲线
-#   ~18:30     → 中证指数官网当日滚动 PE（18:03 抓还没出，19:15 已出）
-#   20:00-21:00→ 东财两融晚间批次（偶有延迟至次日 08:30-09:00 交易所正式发布）
-# 所以：
-#   19:20 全量抢早——指数/涨跌停/10Y/广度齐全，两融大概率还是昨天（页面标注 as-of）
-#   21:10 全量补全——等两融晚间落地后覆盖同一份快照
-#   09:10 盘前轻量——仅重拉 margin.csv（~5s，跳过 200 只个股广度与历史归档），
-#                    兜底前一晚两融延迟，确保 09:30 开盘前杠杆层拿到完整 T-1 口径
+# 每天跑两次，都围绕"收盘口径的判级数据"：
+#
+#   21:40 CST  全量     —— 两融（20:00–21:00 落地）之后一次性抓全：指数收盘 + PE + 10Y
+#                          + 两融 + 涨跌停 + 200 只个股广度。留 40 分钟余量。
+#   08:45 CST  盘前补跑 —— 只确认"上一个交易日"的快照是否完整：完整就退出，缺/残才重建。
+#
+# 为什么合并成一次：19:20 那次拿到的杠杆层其实是昨天的两融（20:00 才发布），
+# 等于一天产两份成色不同的快照；不如只在数据齐了之后产一份。
+#
+# 为什么补跑在 08:45 而不是 09:30：09:30 之后涨停池已经是当天的，而跌停家数是杠杆层
+# 判级项，开盘瞬间"跌停 0 家"会把杠杆层刷绿。08:45 时中证/两融/个股日线全是前一天的
+# 完整数据，涨跌停池也会被 resolve_limit_date 正确归到上一交易日。
+#
+# 为什么必须有补跑：GitHub 的定时任务延迟可达 15 小时（2026-12-10 实测，12-09 晚间
+# 两次任务拖到 12-10 上午才跑）。"晚上一定产出"这个假设不成立。
 on:
   schedule:
-    - cron: "10 1 * * 1-5"    # 01:10 UTC = 09:10 CST，盘前轻量补两融
-    - cron: "20 11 * * 1-5"   # 11:20 UTC = 19:20 CST，盘后全量抢早
-    - cron: "10 13 * * 1-5"   # 13:10 UTC = 21:10 CST，盘后全量补全
-  workflow_dispatch:          # 也支持手动触发，可选仅补两融
+    - cron: "40 13 * * 1-5"   # 13:40 UTC = 21:40 CST，两融落地后一次性全量
+    - cron: "45 0 * * 1-5"    # 00:45 UTC = 08:45 CST，次日盘前补跑
+  workflow_dispatch:          # 手动触发：默认全量
     inputs:
       mode:
-        description: "运行模式（full=全量快照 / margin-only=仅补两融）"
+        description: "运行模式（full=全量快照 / ensure-last=只补上一个交易日）"
         required: false
         default: "full"
         type: choice
         options:
           - full
-          - margin-only
+          - ensure-last
 
 permissions:
   contents: write
@@ -37,7 +41,7 @@ jobs:
   snapshot:
     runs-on: ubuntu-latest
     env:
-      IS_MARGIN_ONLY: ${{ github.event.schedule == '10 1 * * 1-5' || github.event.inputs.mode == 'margin-only' }}
+      IS_ENSURE_LAST: ${{ github.event.schedule == '45 0 * * 1-5' || github.event.inputs.mode == 'ensure-last' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -49,20 +53,19 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
-      # 盘前 09:10 轻量模式：只重拉 cache/margin.csv（不建当日新快照，不跑广度）
-      - name: Refresh margin only (pre-market)
-        if: env.IS_MARGIN_ONLY == 'true'
-        run: python cn_data.py --margin-only
+      # 盘前补跑：上一个交易日的快照完整就直接退出（不抓任何数据），缺/残才重建
+      - name: Ensure last session (pre-market)
+        if: env.IS_ENSURE_LAST == 'true'
+        run: python refresh_snapshot.py --ensure-last
 
-      # 盘后全量模式：只有数据齐全才退出 0；缺源会退出 1，让这一步变红、且不提交残缺快照
+      # 盘后全量：只有数据齐全才退出 0；缺源会退出 1，让这一步变红、且不提交残缺快照
       - name: Build snapshot
-        if: env.IS_MARGIN_ONLY != 'true'
+        if: env.IS_ENSURE_LAST != 'true'
         run: python refresh_snapshot.py
 
       # 历史判级归档：用 CSV 回溯 2016 至今的判级，落盘 cache/state_hist.json。
-      # 盘前轻量模式跳过（页面会按 margin.csv mtime 自动现场重算尾部 5 天，省去 74s）。
+      # 两种模式都跑（补跑若真重建了快照，归档也得跟着更新；没重建时是无 diff 的幂等重算）。
       - name: Rebuild state history
-        if: env.IS_MARGIN_ONLY != 'true'
         continue-on-error: true
         run: python cn_hist.py
 
@@ -78,11 +81,6 @@ jobs:
             echo "cache 无变化，跳过提交"
             exit 0
           fi
-          if [ "$IS_MARGIN_ONLY" = "true" ]; then
-            MSG="chore: CN margin refresh $(date -u +%Y-%m-%d)"
-          else
-            MSG="chore: CN snapshot $(date -u +%Y-%m-%d)"
-          fi
-          git commit -m "$MSG"
+          git commit -m "chore: CN snapshot $(date -u +%Y-%m-%d)"
           git pull --rebase origin main
           git push

@@ -33,7 +33,8 @@ WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "wo
               "fmt_dir", "join_deltas", "delta_n", "pct_rank_series", "_hist_val_delta",
               "hist_known_layers", "sector_table", "sector_rows_html",
               "_third_friday", "upcoming_events",
-              "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
+              "_prev_weekday", "expected_snapshot_date", "weekdays_between",
+              "freshness"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
                "G_KEYS", "LEVEL_CN", "ITEM_CN", "SECTOR_TIPS",
                "RT_CODES", "RT_NAMES"}
@@ -237,15 +238,43 @@ check("周一早盘应到快照 = 上周五",
 # 周二 14:00 -> 应到快照 = 周一
 check("周二盘中应到快照 = 周一",
       _exp(datetime(2026, 12, 8, 14, 0)), date(2026, 12, 7))
-# 周二 21:30 -> 应到快照 = 今天
-check("周二 21:30 应到快照 = 今天",
-      _exp(datetime(2026, 12, 8, 21, 30)), date(2026, 12, 8))
+# 周二 21:30 -> 应到快照仍是周一（21:40 那班还没跑完，分界线在 21:45）
+check("周二 21:30 应到快照 = 周一",
+      _exp(datetime(2026, 12, 8, 21, 30)), date(2026, 12, 7))
+check("周二 21:44 仍算周一（全量任务刚起跑）",
+      _exp(datetime(2026, 12, 8, 21, 44)), date(2026, 12, 7))
+# 21:45 起才要求当天的快照（2026-12 调度改成 21:40 全量 + 次日 08:45 补跑）
+check("周二 21:45 应到快照 = 今天",
+      _exp(datetime(2026, 12, 8, 21, 45)), date(2026, 12, 8))
+check("周二 23:00 应到快照 = 今天",
+      _exp(datetime(2026, 12, 8, 23, 0)), date(2026, 12, 8))
 check("周一早盘拿周五快照：落后 0 个工作日",
       _wbd(date(2026, 12, 4), date(2026, 12, 4)), 0)
 check("周二 21:30 仍拿周一快照：落后 1 个工作日",
       _wbd(date(2026, 12, 7), date(2026, 12, 8)), 1)
 check("跨周末只数工作日（周五->周一 = 1）",
       _wbd(date(2026, 12, 4), date(2026, 12, 7)), 1)
+
+# 新鲜度合成：决定"要不要挂警告 + 给手动拉取入口"，是本轮改动的核心行为
+_fr = ns["freshness"]
+# 12-11 09:00（周四早盘）：应到 12-10，手上只有 12-09 → 该报警，且给手动入口
+_r = _fr(datetime(2026, 12, 11, 9, 0), date(2026, 12, 9))
+check("早盘落后 1 天 → stale（两道都没兜住）", (_r["lag_days"], _r["stale"], _r["soft"]), (1, True, False))
+# 12-10 22:00：21:40 那次可能还在跑 → 宽限，只给软提示
+_r = _fr(datetime(2026, 12, 10, 22, 0), date(2026, 12, 9))
+check("22:00 落后 1 天 → 宽限（任务可能还在跑）", (_r["lag_days"], _r["stale"], _r["soft"]), (1, False, True))
+# 12-11 06:00：08:45 补跑还没到 → 宽限
+_r = _fr(datetime(2026, 12, 11, 6, 0), date(2026, 12, 9))
+check("06:00 落后 → 宽限（补跑还没到）", (_r["soft"], _r["stale"]), (True, False))
+# 12-10 16:00：应到 12-09，手上就是 12-09 → 不报
+_r = _fr(datetime(2026, 12, 10, 16, 0), date(2026, 12, 9))
+check("收盘后数据已到 → 不报警", (_r["lag_days"], _r["stale"], _r["soft"]), (0, False, False))
+# 12-11 08:45 之后补跑失败 → 12-11 09:00 必报（同上），周末也应报
+_r = _fr(datetime(2026, 12, 12, 10, 0), date(2026, 12, 9))
+check("周六仍落后 2 天 → stale", (_r["lag_days"], _r["stale"]), (2, True))
+check("as-of 缺失 → 全部不报（不编造）",
+      _fr(datetime(2026, 12, 11, 9, 0), None),
+      {"lag_days": None, "grace": False, "stale": False, "soft": False})
 
 print()
 print("=" * 64)
@@ -538,6 +567,24 @@ check("15:05 收盘后仍刷一次拿定盘价", _rpw(datetime(2026, 12, 8, 15, 
 check("15:06 出窗口（停止请求）", _rpw(datetime(2026, 12, 8, 15, 6)), False)
 check("20:00 夜间不请求", _rpw(datetime(2026, 12, 8, 20, 0)), False)
 check("周六不请求", _rpw(datetime(2026, 12, 5, 10, 0)), False)
+
+print()
+print("=" * 64)
+print("[16e] 快照按「数据日」命名（补跑的前提）")
+print("=" * 64)
+# 2026-12-10：12:05 那次跑出来的文件叫 snap_20261210.json，装的是 12-09 的数据。
+# 补跑发生在第二天早上，按运行日命名必然错位 —— 所以取名改用指数 as-of。
+import cn_data as _D3  # noqa: E402
+_f1 = pd.DataFrame({"date": pd.to_datetime(["2026-12-08", "2026-12-09"])})
+_f2 = pd.DataFrame({"date": pd.to_datetime(["2026-12-05", "2026-12-09"])})
+check("as-of 取所有指数里最晚那天", _D3.snapshot_asof({"a": _f1, "b": _f2}), date(2026, 12, 9))
+check("单个指数也能判", _D3.snapshot_asof({"a": _f1}), date(2026, 12, 9))
+check("全空返回 None（不编造日期）", _D3.snapshot_asof({"a": None, "b": pd.DataFrame()}), None)
+check("空字典返回 None", _D3.snapshot_asof({}), None)
+_RS_SRC = (SRC.parent / "refresh_snapshot.py").read_text(encoding="utf-8")
+check_true("补跑模式存在", "--ensure-last" in _RS_SRC)
+check_true("补跑会核对数据日与目标日是否一致",
+           'data_asof' in _RS_SRC and "不是 {target}" in _RS_SRC)
 
 # 节假日：涨停池给的是上一交易日 -> 不能拿上一交易日收盘冒充今天
 ns["fetch_rt_limits"] = lambda: {"date": "20261207", "zt": 51, "dt": 42}

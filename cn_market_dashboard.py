@@ -32,7 +32,7 @@ cn_market_dashboard.py — A 股宏观状态与杠杆情绪看板
   1) 行动条标签按时段动态切换（今日纪律 / 昨日纪律 / 明日纪律）；
   2) 去掉盘中 60s 自动轮询，盘中不展示波动的涨跌停家数（仍保留节假日校验）；
   3) decide() 文案全部改为「宽基 + 行业指数」低频纪律，去掉个股做T/止损与融资盘指令；
-  4) 新鲜度与两融滞后提示适配 09:10 盘前轻量补两融调度。
+  4) 新鲜度与两融滞后提示适配「21:40 全量 + 次日 08:45 补跑」调度。
 """
 from __future__ import annotations
 
@@ -1855,15 +1855,40 @@ def _prev_weekday(d: date) -> date:
 def expected_snapshot_date(now: datetime) -> date:
     """「此刻应该已经有哪天的快照」。
 
-    Actions 在工作日 09:10（盘前补两融）/ 19:20 / 21:10 运行，所以 20:00 之后应当已有当日快照；
+    调度是「21:40 全量 + 次日 08:45 补跑」（2026-12 改，原来 19:20/21:10 两班已合并），
+    所以分界线在 **21:45**：那之后才要求当天的快照，之前只要求上一工作日的。
+    旧版写的是 20:00，会让 20:00–21:45 之间误以为"今天的快照该有了"。
+
     更早的时段（含周一早盘、整个周末）应当有的是上一工作日的快照。
     旧版用「快照年龄 > 30 小时」，于是每周日、每周一早盘必然挂一条黄色过期警告，
     而它其实一点问题都没有。节假日仍可能误报——文案里已注明。
     """
     t = now.date()
-    if now.weekday() < 5 and now.hour >= 20:
+    hm = now.hour * 100 + now.minute
+    if now.weekday() < 5 and hm >= 2145:
         return t
     return _prev_weekday(t)
+
+
+def freshness(now: datetime, idx_asof: date | None) -> dict:
+    """数据新鲜度：判级用的指数 as-of 落后了没有、此刻该不该报。
+
+    抽成纯函数是因为它直接决定"要不要在页面顶部挂警告 + 给手动拉取入口"，
+    是最该被断言的行为，而它原来散在模块级的四五行里，测不到。
+
+    两个关键判断：
+    1) 基准是**指数 as-of**，不是快照抓取时刻 —— 判级吃的是指数收盘，
+       快照只是容器（2026-12 之前快照还按运行日命名，两者能差一天）。
+    2) **宽限期**：21:40 那次可能还在跑（GitHub 会延迟数小时），08:45 的补跑也还没到。
+       宽限期内落后 1 天属正常流程，不报警；只有两道都没兜住才 stale。
+    """
+    if idx_asof is None:
+        return {"lag_days": None, "grace": False, "stale": False, "soft": False}
+    lag = weekdays_between(idx_asof, expected_snapshot_date(now))
+    hm = now.hour * 100 + now.minute
+    grace = (hm >= 2145) or (hm < 845)
+    return {"lag_days": lag, "grace": grace,
+            "stale": lag >= 1 and not grace, "soft": lag >= 1 and grace}
 
 
 def weekdays_between(a: date, b: date) -> int:
@@ -1883,14 +1908,20 @@ try:
 except Exception:
     _snap_age_h, _snap_day = None, None
 
-_lag_days = weekdays_between(_snap_day, expected_snapshot_date(now_cn)) if _snap_day else None
-_stale = bool(_lag_days is not None and _lag_days >= 2)
-_lag_soft = bool(_lag_days is not None and _lag_days == 1)
-
 # 指数数据的 as-of：抓取日期天天变，指数 as-of 才是"这批行情走到哪一天"。
-# 下面的口径一致性判定与两融滞后判定都用它当基准。
+# 新鲜度、口径一致性、两融滞后三处都以它为准。
 _idx_asof = max((df["date"].iloc[-1].date() for df in idx.values()
                  if df is not None and not df.empty), default=None)
+
+# 落后判定用**指数 as-of**，不用快照抓取时刻。
+# 判级真正吃的是指数收盘，快照只是容器；而且 2026-12-10 之前快照按运行日命名，
+# 抓取时刻和里面的数据日能差一天（12-09 08:02 抓的那份装的是 12-08 的数据）。
+# 用 as-of 判断"数据更没更新到最近交易日"，才和用户看到的数字对得上。
+_FRESH = freshness(now_cn, _idx_asof)
+_lag_days = _FRESH["lag_days"]
+_hm_now = now_cn.hour * 100 + now_cn.minute
+_stale = _FRESH["stale"]
+_lag_soft = _FRESH["soft"]
 
 # 快照内部口径不一致：涨跌停池取的是"今天"，而指数/成交额要等中证 18:00 后才更新。
 # 2026-12-08 10:56 那次手动触发就是典型（涨停 60 家是盘中数、指数还是 12-07）。
@@ -1915,6 +1946,36 @@ except Exception:
 _mg_asof = mg_v["as_of"] if mg_v else None
 _mg_lag = ((_idx_asof - _mg_asof).days if (_idx_asof and _mg_asof) else None)
 
+def _admin_password() -> str:
+    try:
+        return str(st.secrets.get("ADMIN_PASSWORD", "") or "")
+    except Exception:
+        return ""
+
+
+def pull_latest(key_suffix: str) -> None:
+    """密码 + 按钮 + 现场抓取。侧边栏与正文横幅共用一份，避免两处逻辑漂移。
+
+    为什么要密码：这是公开页面，任何访客都能触发一次 5 分钟的全量抓取，
+    不设门槛等于给 Streamlit Cloud 的免费额度开了个后门。
+    """
+    exp = _admin_password()
+    if not exp:
+        st.caption("未配置 ADMIN_PASSWORD，页面内无法拉取；数据由 GitHub Actions 每日更新。")
+        return
+    pw = st.text_input("管理员密码", type="password", key=f"_adm_pw_{key_suffix}")
+    if st.button("立即拉取最新数据（约 3–5 分钟）", key=f"_pull_{key_suffix}",
+                 width="stretch"):
+        if pw != exp:
+            st.error("密码不对")
+            return
+        st.cache_data.clear()
+        with st.spinner("正在抓取…请勿关闭页面"):
+            load_data(force_refresh=True)
+        st.success("已更新，正在刷新页面…")
+        st.rerun()
+
+
 # ---- 侧边栏：数据来源与刷新（默认收起，不干扰访客）----
 with st.sidebar:
     st.markdown("#### 数据")
@@ -1924,22 +1985,7 @@ with st.sidebar:
     if _lag_days is not None:
         st.caption(f"落后应到快照 {_lag_days} 个工作日" if _lag_days else "已是最新工作日快照")
     st.caption("指数 中证｜利率 中债｜杠杆 东财｜行情 新浪")
-    _pw_expected = ""
-    try:
-        _pw_expected = str(st.secrets.get("ADMIN_PASSWORD", "") or "")
-    except Exception:
-        _pw_expected = ""
-    if _pw_expected:
-        _pw = st.text_input("管理员密码（重新抓取）", type="password", key="_adm_pw")
-        if _pw and _pw == _pw_expected:
-            if st.button("立即抓取最新数据（约 3–5 分钟）", width="stretch"):
-                st.cache_data.clear()
-                with st.spinner("正在抓取…请勿关闭页面"):
-                    load_data(force_refresh=True)
-                st.success("已更新，正在刷新页面…")
-                st.rerun()
-    else:
-        st.caption("未配置 ADMIN_PASSWORD，抓取按钮已禁用；数据由 GitHub Actions 每日更新。")
+    pull_latest("side")
 
 @st.fragment(run_every="30s")
 def render_term_top(idx_asof, src_ok: int, src_n: int) -> None:
@@ -1979,16 +2025,26 @@ render_realtime()
 if _stale:
     _lim_note = (f"涨跌停取 {lim.get('date')}（{lim.get('stale_days', 0)} 天前）"
                  if lim.get("date") else "涨跌停数据缺失")
+    _want = expected_snapshot_date(now_cn)
     st.markdown(
-        f'<div class="stale-bar">⚠ 快照停在 <b>{_fetch_at}</b>，落后应到快照 '
-        f'<b>{_lag_days} 个工作日</b> · {_lim_note} · '
-        f'Actions 应在工作日 09:10（补两融）/ 19:20 / 21:10 更新；若这几天是法定节假日则属正常</div>',
+        f'<div class="stale-bar">⚠ 数据没更新到最近交易日：判级仍用 '
+        f'<b>{_idx_asof}</b> 收盘，应到 <b>{_want}</b> 但没拿到（落后 {_lag_days} 个工作日）'
+        f' · 最近一次快照 {_fetch_at} · {_lim_note} · '
+        f'Actions 应在工作日 21:40 全量、次日 08:45 补跑；若这几天是法定节假日则属正常</div>',
         unsafe_allow_html=True,
     )
+    # 侧边栏默认收起，藏在里面的按钮等于没有 —— 落后时把入口摆到正文里。
+    with st.expander("数据没更新？手动拉取一次（约 3–5 分钟）", expanded=False):
+        st.caption(f"补跑是 08:45 那次；如果它也失败了（GitHub 定时任务会延迟数小时），"
+                   f"这里可以现场抓一次。抓到的快照按数据日命名，不会污染历史。")
+        pull_latest("main")
 elif _lag_soft:
+    _soft = ("今晚 21:40 的全量任务可能还在跑（GitHub 定时任务会延迟数小时）"
+             if _hm_now >= 2145 else
+             "08:45 的补跑还没到；若它也失败，这里会变成可手动拉取的提示")
     st.markdown(
-        f'<div class="lag-note">今日快照尚未生成（Actions 19:20 起跑）· 当前展示 <b>{_fetch_at}</b> 的收盘数据'
-        f' · 若今日休市则属正常</div>',
+        f'<div class="lag-note">当前展示 <b>{_fetch_at}</b> 的收盘数据（{_idx_asof} 口径）'
+        f' · {_soft} · 若今日休市则属正常</div>',
         unsafe_allow_html=True,
     )
 
@@ -1997,7 +2053,7 @@ if _rt_mode == "close":
     st.markdown(
         f'<div class="lag-note">行情与涨跌停已更新至 <b>{_now_rt.strftime("%m-%d")} 收盘</b>；'
         f'三层判级仍用 <b>{_idx_asof}</b> 收盘口径 —— 中证滚动 PE（ERP）与两融要等 18:00 后，'
-        f'广度要等个股日线落盘，齐了由 19:20 的 Actions 统一进快照</div>',
+        f'广度要等个股日线落盘，齐了由 21:40 的 Actions 统一进快照</div>',
         unsafe_allow_html=True,
     )
 elif _asof_gap:
@@ -2020,7 +2076,7 @@ elif _asof_gap:
 if _mg_lag is not None and _mg_lag >= 1:
     st.markdown(
         f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 天）——'
-        f'交易所两融于次日 08:30–09:00 公布，Actions 09:10 轻量任务会自动补齐；在此之前杠杆层用前一交易日口径</div>',
+        f'两融是 T 日 20:00–21:00 发布，21:40 那次全量能拿到当日值；在此之前杠杆层用前一交易日口径</div>',
         unsafe_allow_html=True,
     )
 

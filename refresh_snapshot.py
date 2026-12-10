@@ -1,9 +1,17 @@
 """refresh_snapshot.py — 离线生成一份快照，并校验完整度。
 
-用途
-----
-GitHub Actions 每天收盘后跑一次，产出 cache/ 下的快照与 CSV 并提交进仓库；
-页面上线后直接读这份快照，访客不用等 5 分钟的抓取。
+两种模式
+--------
+`python refresh_snapshot.py`               盘后全量：抓取并生成当日（数据日）快照
+`python refresh_snapshot.py --ensure-last` 次日盘前补跑：只确认"上一个交易日"的快照完整，
+                                           完整就直接退出，缺/残才重建
+
+为什么要补跑
+------------
+2026-12-10 实测：GitHub 的定时任务延迟可达 **15 小时**（12-09 晚间的两次盘后任务拖到
+12-10 上午才跑）。所以"晚上一定产出快照"这个假设不成立，必须在次日开盘前兜一次。
+补跑放在 **08:45**（开盘前）而不是 09:30：09:30 之后涨停池已经是当天的了，而跌停家数是
+杠杆层判级项，开盘瞬间"跌停 0 家"会直接把杠杆层刷绿。
 
 为什么要有校验
 --------------
@@ -15,8 +23,10 @@ Actions 跑在海外机房，访问中证/中债/新浪可能偶发超时。若�
 """
 from __future__ import annotations
 
+import json
 import sys
 import time
+from datetime import date, timedelta
 
 import cn_data as D
 
@@ -37,16 +47,12 @@ def _margin_asof() -> str:
         return "读取失败"
 
 
-def main() -> int:
-    t0 = time.time()
-    snap = D.build_snapshot()
-    el = time.time() - t0
-
+def _checks(snap: dict) -> dict:
+    """核心源完整度。**只有全 True 才允许提交**，加分项缺失只告警。"""
     idx_ok = snap.get("index_ok") or {}
     br = snap.get("breadth") or {}
     lim = snap.get("limits") or {}
-
-    checks = {
+    return {
         # all_a（中证全指）必须齐：成交额强度与融资买入占比都依赖它，
         # 缺了它趋势层会静默掉到 unknown，而不是报错。
         "指数(中证)": all(idx_ok.get(k) for k in ("hs300", "zz500", "zz1000", "all_a")),
@@ -56,6 +62,15 @@ def main() -> int:
         f"均线广度≥{MIN_BREADTH}只": int(br.get("ok") or 0) >= MIN_BREADTH,
         "涨跌停池": lim.get("zt") is not None or lim.get("dt") is not None,
     }
+
+
+def _report(snap: dict, elapsed: float) -> list:
+    """打印一份人能读的体检报告，返回失败项。"""
+    idx_ok = snap.get("index_ok") or {}
+    br = snap.get("breadth") or {}
+    lim = snap.get("limits") or {}
+    checks = _checks(snap)
+
     # zz2000（微盘）/ div（红利）只是加分项：缺了分别只影响「微盘相对」与「红利读数」，
     # 不该让整份快照作废
     for _k, _what in (("zz2000", "微盘相对强度"), ("div", "红利相对强度")):
@@ -71,7 +86,7 @@ def main() -> int:
         print(f"  OK    行业指数 {len(_sec)}/{len(_sec)}")
 
     print("=" * 56)
-    print(f"快照完成，耗时 {el:.1f}s")
+    print(f"快照完成，耗时 {elapsed:.1f}s   数据日 {snap.get('data_asof')}")
     print(f"  指数 as-of     {idx_ok}")
     print(f"  广度           {br.get('ma20_pct')}% / {br.get('ma60_pct')}%  "
           f"样本 {br.get('ok')}/{br.get('tried')}  as-of {br.get('as_of')}")
@@ -81,13 +96,61 @@ def main() -> int:
     for k, v in checks.items():
         print(f"  {'OK ' if v else 'FAIL'}  {k}")
     print("=" * 56)
+    return [k for k, v in checks.items() if not v]
 
-    bad = [k for k, v in checks.items() if not v]
+
+def _build() -> int:
+    t0 = time.time()
+    snap = D.build_snapshot()
+    bad = _report(snap, time.time() - t0)
     if bad:
         print(f"\n数据不完整：{', '.join(bad)}")
         print("不提交快照，保留上一份可用数据（页面会显示数据过期提示）。")
         return 1
     return 0
+
+
+def _prev_weekday(d: date) -> date:
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def _ensure_last() -> int:
+    """次日盘前补跑：上一个交易日的快照完整就什么都不做。
+
+    判据是**文件是否存在 + 内部 checks 是否全过**，不是"跑没跑过"——
+    因为文件可能来自一次中途失败的运行，存在但不完整。
+    """
+    target = _prev_weekday(D.today_cn())
+    p = D.CACHE / f"snap_{target:%Y%m%d}.json"
+    if p.exists():
+        try:
+            snap = json.loads(p.read_text(encoding="utf-8"))
+            # 光有文件不够：文件名的日期必须和里面的数据日一致。
+            # 2026-12-10 之前快照按运行日命名，snap_20261209.json 里装的其实是 12-08 的数据，
+            # 只查 checks 会放行这种错位的文件。
+            da = str(snap.get("data_asof") or "")
+            if da and da != target.isoformat():
+                print(f"{p.name} 的数据日是 {da}，不是 {target} → 重建")
+                return _build()
+            bad = [k for k, v in _checks(snap).items() if not v]
+            if not bad:
+                print(f"{target} 的快照已完整（{p.name}），补跑无需重建。")
+                return 0
+            print(f"{p.name} 存在但不完整：{', '.join(bad)} → 重建")
+        except Exception as e:
+            print(f"{p.name} 读取失败（{e}）→ 重建")
+    else:
+        print(f"缺 {p.name}（{target} 的快照没生成）→ 重建")
+    return _build()
+
+
+def main() -> int:
+    if "--ensure-last" in sys.argv:
+        return _ensure_last()
+    return _build()
 
 
 if __name__ == "__main__":

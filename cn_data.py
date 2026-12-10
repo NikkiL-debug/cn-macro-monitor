@@ -411,6 +411,27 @@ def save_snapshot(snap: dict, d: date | None = None) -> None:
         pass
 
 
+def snapshot_asof(idx: dict) -> date | None:
+    """快照该按**数据日**命名，不按运行日。
+
+    2026-12-10 踩到的：12:05 跑了一次（GitHub 定时任务延迟 15 小时补跑），
+    指数还是 12-09 收盘，文件却叫 snap_20261210.json。后果有两个：
+      1) `_hist_dates()` 会把 12-10 当成"有快照的交易日"，归档里多一条与 12-09 完全相同的状态；
+      2) "今天有没有快照"的判断被它骗过 —— 明明装的是昨天数据，却不报"数据落后"。
+    更根本的是：**补跑必然发生在第二天早上**，按运行日命名就一定会错位。
+
+    所以取名用指数 as-of（六个宽基里最新的那天），拿不到才退回运行日。
+    """
+    ds = []
+    for df in (idx or {}).values():
+        try:
+            if df is not None and not df.empty:
+                ds.append(df["date"].iloc[-1].date())
+        except Exception:
+            continue
+    return max(ds) if ds else None
+
+
 def load_snapshot(d: date | None = None) -> dict | None:
     p = _cache_path("snap", d)
     if not p.exists():
@@ -484,16 +505,23 @@ def build_snapshot(breadth_n: int = 200) -> dict:
         snap["breadth"] = {"error": "无股票列表"}
 
     snap["done"] = True
-    save_snapshot(snap)
+    # 按数据日命名（见 snapshot_asof 的注释）。拿不到 as-of 时退回运行日，
+    # 但那种情况下上面的 checks 也会失败、不会提交，所以不会把错位的文件留在仓库里。
+    asof = snapshot_asof(idx)
+    snap["data_asof"] = asof.isoformat() if asof else None
+    save_snapshot(snap, asof)
     return snap
 
 
 def refresh_margin_only() -> dict | None:
-    """盘前 09:10 轻量任务：仅重拉两融 CSV，不重跑 200 只个股广度。
+    """只重拉两融 CSV，不重跑 200 只个股广度。
+
+    **2026-12 起不再是定时任务**：19:20/21:10 两班合并成 21:40 一班，那时两融已经落地，
+    所以不需要盘前单独补。保留这个函数只为手动救急（`python cn_data.py --margin-only`）。
 
     关键约束：
     1) 绝不生成当日新的 snap_YYYYMMDD.json，也不改原快照的 fetched_at——
-       否则 09:10 盘前就会把「今天」写进 _hist_dates()，导致看板误判今天已有收盘快照。
+       否则盘前就会把「今天」写进 _hist_dates()，导致看板误判今天已有收盘快照。
     2) 只更新 cache/margin.csv，并在原最新快照里记录 margin_refreshed_at；
        看板的 _HIST_SIG 监听了 margin.csv 的 mtime，刷新后会自动重算尾部 5 天状态。
     """
