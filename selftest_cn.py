@@ -28,6 +28,7 @@ SRC = Path(__file__).resolve().parent / "cn_market_dashboard.py"
 WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "worst_of",
               "pct_rank", "fmt", "_pct_s", "decide", "style_state", "div_state",
               "parse_tencent_quote", "in_session", "rt_bar_html", "rt_state",
+              "rt_poll_window",
               "diff_snapshots", "detect_state_transitions", "_noise_masks", "_dir_of",
               "fmt_dir", "join_deltas", "delta_n", "pct_rank_series", "_hist_val_delta",
               "hist_known_layers", "sector_table", "sector_rows_html",
@@ -526,6 +527,17 @@ check("15:04 -> close（收盘价已定，直接给收盘口径）",
 check("15:05 -> close", rs(datetime(2026, 12, 8, 15, 5))[0], "close")
 check("20:00 -> close", rs(datetime(2026, 12, 8, 20, 0))[0], "close")
 check("live 模式带回报价", bool(rs(datetime(2026, 12, 8, 10, 30))[1]), True)
+
+# 2026-12-10：行情条改成交易时段 60 秒轮询。窗口外不发请求，否则收盘后每分钟
+# 刷到的都是同一个收盘价，白烧接口。
+_rpw = ns["rt_poll_window"]
+check("09:24 未进窗口（不轮询）", _rpw(datetime(2026, 12, 8, 9, 24)), False)
+check("09:25 进窗口（开盘前 5 分钟起）", _rpw(datetime(2026, 12, 8, 9, 25)), True)
+check("11:00 盘中在窗口", _rpw(datetime(2026, 12, 8, 11, 0)), True)
+check("15:05 收盘后仍刷一次拿定盘价", _rpw(datetime(2026, 12, 8, 15, 5)), True)
+check("15:06 出窗口（停止请求）", _rpw(datetime(2026, 12, 8, 15, 6)), False)
+check("20:00 夜间不请求", _rpw(datetime(2026, 12, 8, 20, 0)), False)
+check("周六不请求", _rpw(datetime(2026, 12, 5, 10, 0)), False)
 
 # 节假日：涨停池给的是上一交易日 -> 不能拿上一交易日收盘冒充今天
 ns["fetch_rt_limits"] = lambda: {"date": "20261207", "zt": 51, "dt": 42}

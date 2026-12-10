@@ -1801,15 +1801,38 @@ _now_rt = datetime.now(CN_TZ)
 _rt_mode, _rt_q, _rt_lp = rt_state(_now_rt)
 
 
-def render_realtime() -> None:
-    """顶部行情条：仅在页面加载/刷新时拉取一次，不做盘中 60s 后台轮询。
+def rt_poll_window(now: datetime) -> bool:
+    """行情条自动轮询的时间窗：工作日 09:25–15:05。
 
-    指数持仓以盘前定纪律为主，去掉后台轮询可避免页面挂着时反复请求东财/腾讯接口。
+    两端各留 5 分钟缓冲：开盘前 5 分钟开始轮询，9:30 一到就有数；收盘后多刷 5 分钟，
+    拿到 15:00 的定盘价再停。窗口外**不发请求**——收盘后每分钟刷到的都是同一个收盘价，
+    纯属浪费。
     """
-    if not _rt_mode:
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 100 + now.minute
+    return 925 <= hm <= 1505
+
+
+@st.fragment(run_every="60s")
+def render_realtime() -> None:
+    """顶部行情条：**交易时段每 60 秒自己刷一次**，收盘后不请求。
+
+    2026-12-10 改：之前是「只在页面加载时拉一次」，结果是页面挂久了行情条静默过期，
+    而顶栏时钟还在走 —— 看起来像"价格一直没变"，比两者都冻结更误导。现在按用户选择
+    改成盘中 60 秒轮询（一天约 340 次 GET，每次只拿 6 个指数，接口很轻）。
+
+    窗口外不请求、直接用页面加载时那一份：这样夜间挂着也不会空刷接口。
+    """
+    now = datetime.now(CN_TZ)
+    if rt_poll_window(now):
+        mode, q, lp = rt_state(now)
+    else:
+        mode, q, lp = _rt_mode, _rt_q, _rt_lp
+    if not mode:
         return
-    ts = _now_rt.strftime("%H:%M:%S") if _rt_mode == "live" else _now_rt.strftime("%H:%M")
-    st.markdown(rt_bar_html(_rt_q, _rt_mode, _rt_lp, ts), unsafe_allow_html=True)
+    ts = now.strftime("%H:%M:%S") if mode == "live" else now.strftime("%H:%M")
+    st.markdown(rt_bar_html(q, mode, lp, ts), unsafe_allow_html=True)
 
 
 # =========================================================
