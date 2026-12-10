@@ -1918,17 +1918,37 @@ with st.sidebar:
     else:
         st.caption("未配置 ADMIN_PASSWORD，抓取按钮已禁用；数据由 GitHub Actions 每日更新。")
 
-st.markdown(
-    f'<div class="term-top">'
-    f'<div><div class="term-title">A 股状态与杠杆情绪看板</div>'
-    f'<div class="term-sub">杠杆与情绪 · 估值与赔率 · 趋势与宽度 ｜ 政策与交割日历独立</div></div>'
-    f'<div class="clocks">'
-    f'<div class="clock"><b>CST</b>{now_cn.strftime("%Y-%m-%d %H:%M")}</div>'
-    f'<div class="clock"><b>快照</b>{_fetch_at[5:16] if len(_fetch_at) > 16 else _fetch_at}</div>'
-    f'<div class="clock"><b>指数源</b>{_src_ok}/{_src_n}</div>'
-    f'</div></div>',
-    unsafe_allow_html=True,
-)
+@st.fragment(run_every="30s")
+def render_term_top(idx_asof, src_ok: int, src_n: int) -> None:
+    """顶栏。**只重跑这一块**，每 30 秒刷新一次时间，不动下面的判级与图表。
+
+    为什么用 fragment 而不是 JS 注入：项目里没有 CDN、没有客户端脚本，
+    `<script>` 在 st.markdown 里根本不会执行；用 components.html 又要跨 iframe 改父页面
+    DOM，脆且难测。fragment 是原生能力，代价只是一次极轻的重跑。
+
+    为什么是 30 秒而不是 1 秒：只显示到分钟，秒针没有信息量；而 60 秒会让分钟数
+    最多晚一整分钟才翻，30 秒把误差压到半分钟以内。
+
+    「快照时刻」**故意不放在这里**：那是脚本跑的时刻，不是数据的时刻。
+    用户要看的是「判级用的是哪一天的收盘」，所以这里给 as-of；精确的抓取时刻
+    留在侧边栏和过期告警里（那两处才是它真正有用的地方）。
+    """
+    now = datetime.now(CN_TZ)
+    _asof = f"{idx_asof:%m-%d} 收盘" if idx_asof else "—"
+    st.markdown(
+        f'<div class="term-top">'
+        f'<div><div class="term-title">A 股状态与杠杆情绪看板</div>'
+        f'<div class="term-sub">杠杆与情绪 · 估值与赔率 · 趋势与宽度 ｜ 政策与交割日历独立</div></div>'
+        f'<div class="clocks">'
+        f'<div class="clock"><b>CST</b>{now.strftime("%m-%d %H:%M")}</div>'
+        f'<div class="clock"><b>判级</b>{_asof}</div>'
+        f'<div class="clock"><b>指数源</b>{src_ok}/{src_n}</div>'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+render_term_top(_idx_asof, _src_ok, _src_n)
 
 render_realtime()
 
@@ -1958,12 +1978,16 @@ if _rt_mode == "close":
         unsafe_allow_html=True,
     )
 elif _asof_gap:
-    _extra = (f"（抓取时刻 <b>{_snap_dt.strftime('%H:%M')}</b> 在盘中，涨停家数还会变）"
+    # 原来是 ⚠ 红色告警条（措辞是「口径不一致」）。降级成一行中性说明，原因有二：
+    #   1) 这条只会在「盘中手动抓取」或「中证 18:00 后仍没更新」时出现，正常读者基本看不到；
+    #   2) 「口径不一致」这种措辞会让人以为页面坏了，而事实只是两份数据的时间不同步。
+    # 现在改成把两个 as-of 平铺说清，读者自己判断影响 —— 这比喊一句警告有用。
+    _extra = (f"（抓取时刻 {_snap_dt.strftime('%H:%M')}，涨停家数还会变）"
               if _intraday else "")
     st.markdown(
-        f'<div class="stale-bar">⚠ 快照口径不一致：涨停/跌停取 <b>{_lim_asof}</b>，'
-        f'指数与成交额取 <b>{_idx_asof}</b>——两者不是同一天{_extra}。'
-        f'中证指数要 18:00 后才更新当日收盘，所以盘中/刚收盘触发的快照必然混口径</div>',
+        f'<div class="lag-note">涨跌停取 <b>{_lim_asof}</b>，指数与成交额取 '
+        f'<b>{_idx_asof}</b>{_extra} —— 中证指数 18:00 后才更新当日收盘，'
+        f'本快照在那之前抓取，所以两者差一天；<b>判级以指数口径为准</b></div>',
         unsafe_allow_html=True,
     )
 

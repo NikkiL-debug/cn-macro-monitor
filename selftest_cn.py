@@ -844,6 +844,13 @@ check("看板运行时不再直接引用 D.SECTOR_CODES",
 check_true("兜底用 getattr，旧模块下也不会崩",
            'getattr(D, "SECTOR_CODES", None) or {}' in _DASH_SRC)
 
+# 顶栏（2026-12 改）：时间自刷新、主指标从「快照时刻」换成「判级 as-of」、
+# 去掉吓人的「口径不一致」告警条。这三条都是刻意的产品决定，锁住防回退。
+check("顶栏不再以「快照时刻」为主指标", "<b>快照</b>" in _DASH_SRC, False)
+check_true("顶栏给的是判级 as-of", "<b>判级</b>" in _DASH_SRC)
+check("不再有「快照口径不一致」告警条", "快照口径不一致" in _DASH_SRC, False)
+check_true("顶栏时间靠 fragment 自刷新", '@st.fragment(run_every="30s")' in _DASH_SRC)
+
 print()
 print("=" * 64)
 if fails:
