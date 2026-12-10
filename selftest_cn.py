@@ -850,6 +850,10 @@ check("顶栏不再以「快照时刻」为主指标", "<b>快照</b>" in _DASH_
 check_true("顶栏给的是判级 as-of", "<b>判级</b>" in _DASH_SRC)
 check("不再有「快照口径不一致」告警条", "快照口径不一致" in _DASH_SRC, False)
 check_true("顶栏时间靠 fragment 自刷新", '@st.fragment(run_every="30s")' in _DASH_SRC)
+# 2026-12-10 用户把「（抓取时刻 12:05…）」读成「12-09 12:05 抓的」——只写时分不写日期，
+# 和左边的指数日期并排时人会自动串起来。快照时刻必须带完整日期。
+check("快照时刻带日期（不能只写时分）",
+      '_snap_dt.strftime("%m-%d %H:%M")' in _DASH_SRC, True)
 
 print()
 print("=" * 64)
