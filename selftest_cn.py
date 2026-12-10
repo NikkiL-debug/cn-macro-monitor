@@ -34,7 +34,8 @@ WANT_FUNCS = {"grade_high_bad", "grade_low_bad", "grade_band", "grade_rz5d", "wo
               "_third_friday", "upcoming_events",
               "_prev_weekday", "expected_snapshot_date", "weekdays_between"}
 WANT_ASSIGN = {"TH", "LEVEL_RANK", "LAYER_META", "LEVEL_HEX",
-               "G_KEYS", "LEVEL_CN", "ITEM_CN", "SECTOR_TIPS"}
+               "G_KEYS", "LEVEL_CN", "ITEM_CN", "SECTOR_TIPS",
+               "RT_CODES", "RT_NAMES"}
 
 tree = ast.parse(io.open(SRC, encoding="utf-8").read())
 
@@ -471,13 +472,16 @@ check("空字符串不产生条目", "s_sh000922" in _q, False)
 check("脏输入不抛异常", pq("garbage;;v_x=;"), {})
 check("缺字段不抛异常", pq('v_s_a="1~A~000000"'), {})
 
-RT_CODES = {"hs300": "s_sh000300", "a500": "s_sh000510", "zz1000": "s_sh000852",
-            "all_a": "s_sh000985", "div": "s_sh000922"}
-RT_NAMES = {"hs300": "沪深300", "a500": "中证A500", "zz1000": "中证1000",
-            "all_a": "中证全指", "div": "中证红利"}
-ns.update({"RT_CODES": RT_CODES, "RT_NAMES": RT_NAMES})
+# 行情条的代码表从看板里抽（不再本地复制一份）：之前是复制的，
+# 加科创50 时两边会悄悄漂移，而断言永远绿。
+RT_CODES, RT_NAMES = ns["RT_CODES"], ns["RT_NAMES"]
 rb = ns["rt_bar_html"]
+check("RT_CODES 与 RT_NAMES 的键一一对应", sorted(RT_CODES), sorted(RT_NAMES))
+check("科创50 已进实时条", RT_CODES.get("star"), "s_sh000688")
+check("科创50 的中文名", RT_NAMES.get("star"), "科创50")
+check("实时条共 6 个指数", len(RT_CODES), 6)
 _q2 = {"s_sh000300": {"name": "沪深300", "last": 4013.84, "chg": 19.73, "pct": 0.49, "amount_yi": 3973.5},
+       "s_sh000688": {"name": "科创50", "last": 1455.71, "chg": 74.71, "pct": 5.41, "amount_yi": 700.9},
        "s_sh000985": {"name": "中证全指", "last": 4995.25, "chg": 92.10, "pct": 1.88, "amount_yi": 14889.3}}
 _h_live = rb(_q2, "live", {"zt": 108, "dt": 4}, "10:30:00")
 _h_close = rb(_q2, "close", {"zt": 108, "dt": 4}, "15:36")
@@ -487,6 +491,10 @@ check_true("收盘后标签是「今日收盘」", ">今日收盘<" in _h_close)
 check_true("收盘后带 close 样式", 'rt-bar close' in _h_close)
 check("收盘后不叫「实时」", ">实时<" in _h_close, False)
 check_true("涨用 up 类（红涨）", 'class="up"' in _h_close)
+check_true("科创50 出现在行情条里", "科创50" in _h_close)
+check_true("科创50 的点位与涨幅都在", "1,455.71" in _h_close and "+5.41%" in _h_close)
+check("行情条顺序：沪深300 < 科创50 < 中证全指",
+      _h_close.index("沪深300") < _h_close.index("科创50") < _h_close.index("中证全指"), True)
 check_true("成交额已换算成亿元", "14,889 亿" in _h_close)
 check_true("涨停家数带进条里", "涨停 <b>108</b>" in _h_close)
 check("空报价不崩", rb({}, "close", None, "15:36") != "", True)
