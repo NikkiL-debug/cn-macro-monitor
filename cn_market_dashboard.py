@@ -2077,34 +2077,6 @@ elif _lag_soft:
         unsafe_allow_html=True,
     )
 
-if _rt_mode == "close":
-    # 当日收盘价已经有了，就别说「口径不一致」这种吓人的话，直接讲清楚哪块更新了。
-    # 涨跌停必须单独写它的 as-of：它是快照里的数，跟着 21:40 那次跑，不是跟着行情走。
-    # 原来这里一句「行情与涨跌停已更新至今天收盘」，在快照还没到那天时是假话。
-    _lim_txt = (f'、涨跌停 {_lim_asof.strftime("%m-%d")}' if _lim_asof else "")
-    st.markdown(
-        f'<div class="lag-note">行情已更新至 <b>{_now_rt.strftime("%m-%d")} 收盘</b>{_lim_txt}；'
-        f'三层判级仍用 <b>{_idx_asof}</b> 收盘口径 —— 中证滚动 PE（ERP）与两融要等 18:00 后，'
-        f'广度要等个股日线落盘，齐了由 21:40 的 Actions 统一进快照</div>',
-        unsafe_allow_html=True,
-    )
-elif _asof_gap:
-    # 原来是 ⚠ 红色告警条（措辞是「口径不一致」）。降级成一行中性说明，原因有二：
-    #   1) 这条只会在「盘中手动抓取」或「中证 18:00 后仍没更新」时出现，正常读者基本看不到；
-    #   2) 「口径不一致」这种措辞会让人以为页面坏了，而事实只是两份数据的时间不同步。
-    # 现在改成把两个 as-of 平铺说清，读者自己判断影响 —— 这比喊一句警告有用。
-    #
-    # 2026-12-10 用户把这句读成「12-09 12:05 抓的」—— 因为只写了时分、没写日期。
-    # 快照时刻必须带**完整日期**，否则和左边的指数日期并排时，人会自动把两者串起来。
-    _extra = (f"，生成时 A 股正在交易（涨停家数还会变）" if _intraday else "")
-    st.markdown(
-        f'<div class="lag-note">涨跌停取 <b>{_lim_asof}</b>，指数与成交额取 <b>{_idx_asof}</b>'
-        f' —— 这份快照是 <b>{_snap_dt.strftime("%m-%d %H:%M")}</b> 生成的{_extra}。'
-        f'中证指数 18:00 后才更新当日收盘，所以盘中的快照只能拿到前一天的指数；'
-        f'<b>判级以指数口径为准</b></div>',
-        unsafe_allow_html=True,
-    )
-
 if _mg_lag is not None and _mg_lag >= 1:
     st.markdown(
         f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 天）——'
@@ -2138,6 +2110,37 @@ st.markdown(
 )
 st.markdown(f'<div class="note" style="margin:-2px 0 10px 4px;">{DEC["detail"]}</div>',
             unsafe_allow_html=True)
+
+# 口径说明挂在行动条下面：它解释的是「判级为什么用的不是今天」，
+# 放在实时行情条下面会被读成在解释那条行情（用户 2026-12-10 明确指出）。
+if _rt_mode == "close":
+    # 当日收盘价已经有了，就别说「口径不一致」这种吓人的话，直接讲清楚哪块更新了。
+    # 涨跌停必须单独写它的 as-of：它是快照里的数，跟着 21:40 那次跑，不是跟着行情走。
+    # 原来这里一句「行情与涨跌停已更新至今天收盘」，在快照还没到那天时是假话。
+    _lim_txt = (f'、涨跌停 {_lim_asof.strftime("%m-%d")}' if _lim_asof else "")
+    st.markdown(
+        f'<div class="lag-note"><b>判级仍用 {_idx_asof} 收盘</b> —— 行情已到 '
+        f'{_now_rt.strftime("%m-%d")} 收盘{_lim_txt}，但中证滚动 PE（ERP）与两融要等 18:00 后、'
+        f'广度要等个股日线落盘，齐了由 21:40 的 Actions 统一进快照；'
+        f'所以上面这条纪律按 <b>{_idx_asof}</b> 收盘定调</div>',
+        unsafe_allow_html=True,
+    )
+elif _asof_gap:
+    # 原来是 ⚠ 红色告警条（措辞是「口径不一致」）。降级成一行中性说明，原因有二：
+    #   1) 这条只会在「盘中手动抓取」或「中证 18:00 后仍没更新」时出现，正常读者基本看不到；
+    #   2) 「口径不一致」这种措辞会让人以为页面坏了，而事实只是两份数据的时间不同步。
+    # 现在改成把两个 as-of 平铺说清，读者自己判断影响 —— 这比喊一句警告有用。
+    #
+    # 2026-12-10 用户把这句读成「12-09 12:05 抓的」—— 因为只写了时分、没写日期。
+    # 快照时刻必须带**完整日期**，否则和左边的指数日期并排时，人会自动把两者串起来。
+    _extra = (f"，生成时 A 股正在交易（涨停家数还会变）" if _intraday else "")
+    st.markdown(
+        f'<div class="lag-note"><b>判级仍用 {_idx_asof} 收盘</b> —— 涨跌停取 <b>{_lim_asof}</b>、'
+        f'指数与成交额取 <b>{_idx_asof}</b>；这份快照是 <b>{_snap_dt.strftime("%m-%d %H:%M")}</b>'
+        f'生成的{_extra}。中证指数 18:00 后才更新当日收盘，所以盘中的快照只能拿到前一天的指数</div>',
+        unsafe_allow_html=True,
+    )
+
 
 # ---- 状态跃迁追踪条：只高亮「发生变化」的信号，解决常亮灯疲劳 ----
 if TRANS["status"] in ("latest", "past"):

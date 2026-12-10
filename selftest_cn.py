@@ -939,6 +939,12 @@ check_true("顶栏时间靠 fragment 自刷新", '@st.fragment(run_every="30s")'
 # 和左边的指数日期并排时人会自动串起来。快照时刻必须带完整日期。
 check("快照时刻带日期（不能只写时分）",
       '_snap_dt.strftime("%m-%d %H:%M")' in _DASH_SRC, True)
+# 口径说明挂在行动条**下面**：它解释的是「判级为什么用的不是今天」。
+# 原来放在实时行情条下面，被读成在解释那条行情（2026-12-10 用户明确指出）。
+check_true("口径说明排在行动条之后（不是行情条之后）",
+           _DASH_SRC.find('所以上面这条纪律按') > _DASH_SRC.find('class="action-bar"') > 0)
+check_true("口径说明点明「上面这条纪律」按哪天定调",
+           "所以上面这条纪律按" in _DASH_SRC)
 
 print()
 print("=" * 64)
