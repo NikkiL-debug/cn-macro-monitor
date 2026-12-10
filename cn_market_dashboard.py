@@ -1870,25 +1870,33 @@ def expected_snapshot_date(now: datetime) -> date:
     return _prev_weekday(t)
 
 
-def freshness(now: datetime, idx_asof: date | None) -> dict:
+def freshness(now: datetime, idx_asof: date | None, trade_days: set | None = None) -> dict:
     """数据新鲜度：判级用的指数 as-of 落后了没有、此刻该不该报。
 
     抽成纯函数是因为它直接决定"要不要在页面顶部挂警告 + 给手动拉取入口"，
     是最该被断言的行为，而它原来散在模块级的四五行里，测不到。
 
-    两个关键判断：
+    三个关键判断：
     1) 基准是**指数 as-of**，不是快照抓取时刻 —— 判级吃的是指数收盘，
        快照只是容器（2026-12 之前快照还按运行日命名，两者能差一天）。
     2) **宽限期**：21:40 那次可能还在跑（GitHub 会延迟数小时），08:45 的补跑也还没到。
        宽限期内落后 1 天属正常流程，不报警；只有两道都没兜住才 stale。
+    3) **休市**：法定节假日是工作日但不开市，指数 as-of 会停在节前最后一个交易日，
+       按"落后 N 个工作日"去报就会整个假期挂着红条。判据是「日历里没有今天」，
+       且必须等到 19:30 之后才判 —— 中证 18:00 后才发当日数据，太早会把正常交易日
+       误判成休市。休市不是故障，所以 stale / soft 都要让位。
     """
     if idx_asof is None:
-        return {"lag_days": None, "grace": False, "stale": False, "soft": False}
+        return {"lag_days": None, "grace": False, "stale": False,
+                "soft": False, "holiday": False}
     lag = weekdays_between(idx_asof, expected_snapshot_date(now))
     hm = now.hour * 100 + now.minute
     grace = (hm >= 2145) or (hm < 845)
-    return {"lag_days": lag, "grace": grace,
-            "stale": lag >= 1 and not grace, "soft": lag >= 1 and grace}
+    holiday = bool(trade_days and now.weekday() < 5 and hm >= 1930
+                   and now.date() not in trade_days and lag >= 1)
+    return {"lag_days": lag, "grace": grace, "holiday": holiday,
+            "stale": lag >= 1 and not grace and not holiday,
+            "soft": lag >= 1 and grace and not holiday}
 
 
 def weekdays_between(a: date, b: date) -> int:
@@ -1917,7 +1925,16 @@ _idx_asof = max((df["date"].iloc[-1].date() for df in idx.values()
 # 判级真正吃的是指数收盘，快照只是容器；而且 2026-12-10 之前快照按运行日命名，
 # 抓取时刻和里面的数据日能差一天（12-09 08:02 抓的那份装的是 12-08 的数据）。
 # 用 as-of 判断"数据更没更新到最近交易日"，才和用户看到的数字对得上。
-_FRESH = freshness(now_cn, _idx_asof)
+# 交易日历：六个宽基里出现过的日期。只用于"今天到底开没开市"，不参与判级。
+_trade_days = set()
+for _df in idx.values():
+    try:
+        if _df is not None and not _df.empty:
+            _trade_days |= set(_df["date"].dt.date)
+    except Exception:
+        continue
+
+_FRESH = freshness(now_cn, _idx_asof, _trade_days)
 _lag_days = _FRESH["lag_days"]
 _hm_now = now_cn.hour * 100 + now_cn.minute
 _stale = _FRESH["stale"]
@@ -2022,7 +2039,18 @@ render_term_top(_idx_asof, _src_ok, _src_n)
 render_realtime()
 
 # --- 数据新鲜度：按「应到快照的工作日」判断，不再用固定的 30 小时 ---
-if _stale:
+if _FRESH["holiday"]:
+    # 休市不是故障：显示上一交易日的数据，并明确说明今天不开市，不要用"数据没更新"吓人。
+    st.markdown(
+        f'<div class="lag-note">今日休市（日历里没有今天的交易数据）· 判级仍用 '
+        f'<b>{_idx_asof}</b> 收盘，也就是上一交易日 · 这不是数据缺失</div>',
+        unsafe_allow_html=True,
+    )
+    with st.expander("若今天其实开了市，说明数据没抓到 —— 手动拉取一次", expanded=False):
+        st.caption("补跑是 08:45 那次；如果它也失败了（GitHub 定时任务会延迟数小时），"
+                   "这里可以现场抓一次。抓到的快照按数据日命名，不会污染历史。")
+        pull_latest("hol")
+elif _stale:
     _lim_note = (f"涨跌停取 {lim.get('date')}（{lim.get('stale_days', 0)} 天前）"
                  if lim.get("date") else "涨跌停数据缺失")
     _want = expected_snapshot_date(now_cn)
@@ -2030,7 +2058,8 @@ if _stale:
         f'<div class="stale-bar">⚠ 数据没更新到最近交易日：判级仍用 '
         f'<b>{_idx_asof}</b> 收盘，应到 <b>{_want}</b> 但没拿到（落后 {_lag_days} 个工作日）'
         f' · 最近一次快照 {_fetch_at} · {_lim_note} · '
-        f'Actions 应在工作日 21:40 全量、次日 08:45 补跑；若这几天是法定节假日则属正常</div>',
+        f'Actions 应在工作日 21:40 全量、次日 08:45 补跑；'
+        f'若今天是法定节假日，19:30 之后这条会改成「今日休市」的说明</div>',
         unsafe_allow_html=True,
     )
     # 侧边栏默认收起，藏在里面的按钮等于没有 —— 落后时把入口摆到正文里。
@@ -2050,8 +2079,11 @@ elif _lag_soft:
 
 if _rt_mode == "close":
     # 当日收盘价已经有了，就别说「口径不一致」这种吓人的话，直接讲清楚哪块更新了。
+    # 涨跌停必须单独写它的 as-of：它是快照里的数，跟着 21:40 那次跑，不是跟着行情走。
+    # 原来这里一句「行情与涨跌停已更新至今天收盘」，在快照还没到那天时是假话。
+    _lim_txt = (f'、涨跌停 {_lim_asof.strftime("%m-%d")}' if _lim_asof else "")
     st.markdown(
-        f'<div class="lag-note">行情与涨跌停已更新至 <b>{_now_rt.strftime("%m-%d")} 收盘</b>；'
+        f'<div class="lag-note">行情已更新至 <b>{_now_rt.strftime("%m-%d")} 收盘</b>{_lim_txt}；'
         f'三层判级仍用 <b>{_idx_asof}</b> 收盘口径 —— 中证滚动 PE（ERP）与两融要等 18:00 后，'
         f'广度要等个股日线落盘，齐了由 21:40 的 Actions 统一进快照</div>',
         unsafe_allow_html=True,

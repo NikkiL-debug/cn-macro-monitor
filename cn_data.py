@@ -246,7 +246,12 @@ def fetch_all_list(pages: int = 8) -> pd.DataFrame | None:
 # 5. 涨停池（东财 push2ex）
 # =========================================================
 def _limit_pool_one(api: str, extra: dict, day: date) -> tuple[int | None, str | None]:
-    """返回 (家数, 接口自报的日期)。**date 参数不可信**，见 fetch_limit_pools。"""
+    """返回 (家数, 接口的 qdate)。
+
+    `date` 参数**是有效的**（2026-12-10 复核：20261208→108/4、20261209→53/7、
+    20261210→59/1、周末→0），qdate 只是"查询日"（恒等于今天），不能当数据日期用。
+    见 resolve_limit_date。
+    """
     params = {"ut": "7eea3edcaed734bea9cbfc24409ed989", "dpt": "wz.ztzt",
               "Pageindex": 0, "pagesize": 5, "date": day.strftime("%Y%m%d")}
     params.update(extra)
@@ -261,17 +266,6 @@ def _limit_pool_one(api: str, extra: dict, day: date) -> tuple[int | None, str |
         return None, None
 
 
-def _parse_qdate(q) -> date | None:
-    """接口的 qdate 是 20261209 这种整数/字符串，转成 date。"""
-    try:
-        s = str(int(q))
-        if len(s) == 8:
-            return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
-    except Exception:
-        pass
-    return None
-
-
 def _prev_weekday(d: date) -> date:
     d -= timedelta(days=1)
     while d.weekday() >= 5:
@@ -279,45 +273,56 @@ def _prev_weekday(d: date) -> date:
     return d
 
 
-def resolve_limit_date(qdate, requested: date, now: datetime) -> date:
-    """把「接口自报日期 / 请求日期 / 此刻」收敛成一个可信的数据日期。
+def resolve_limit_date(requested: date, now: datetime) -> date:
+    """把「请求日期 / 此刻」收敛成可信的数据日期。**不看 qdate**。
 
-    两条规则，都来自 2026-12-09 那次误标：
-    1) **qdate 优先**。实测 `date=20261208` 也会返回当日池子（qdate=20261209），
-       说明接口并不按请求日期取数，请求日期只能当兜底。
-    2) **09:30 之前不可能有"今天"的池子**。开盘前那次抓取拿到的是上一交易日的
-       收盘池，旧版却按请求日期打了今天的戳，于是 12-08 的 108 家涨停被记成 12-09，
-       stale_days 还算成 0 —— 页面因此挂出一条假的「涨停取 12-09、指数取 12-08」告警。
+    2026-12-10 复核推翻了上一版结论。实测 `date` 参数是有效的：
+        20261208 → 108/4（与已知 12-08 收盘一致）
+        20261209 → 53/7（连查两次一致）
+        20261210 → 59/1
+        20261205 / 20261206（周末）→ 0，20261203 → 88
+    之前看着像"接口不理会 date"，是因为我们**永远在请求今天**，而响应里的 `qdate`
+    恰好也等于今天。qdate 是查询日，不是数据日 —— 拿它当日期戳必然把历史数据记成今天。
+
+    唯一需要修正的情形：**09:30 之前请求"今天"**。那时今天的池子还不存在，接口回退给
+    上一交易日的收盘池，所以要归到上一交易日 —— 旧版漏了这一步，把 12-08 的 108 家
+    记成了 12-09，页面因此挂出一条假的「涨停取 12-09、指数取 12-08」告警。
     """
-    real = _parse_qdate(qdate) or requested
+    real = requested
     if real == now.date() and (now.hour, now.minute) < (9, 30):
         real = _prev_weekday(real)
     return real
 
 
-def fetch_limit_pools(d: date | None = None, back: int = 4) -> dict | None:
+def fetch_limit_pools(d: date | None = None, back: int = 4,
+                      trade_days: set | None = None) -> dict | None:
     """涨停池 + 跌停池（东财 push2ex）。已按板块规则判定，比用涨跌幅近似准。
 
     push2ex 会间歇性抽风（实测同一天可返回 data=None），且周末/节假日请求当日必然空。
     所以按「今天 → 往前逐个工作日」回退，最多 back 个交易日；拿到就锁定那一天并标注，
     绝不把「抓不到」填成 0 —— 0 家涨停和「没有数据」在信号上是相反的。
 
-    **日期以响应里的 qdate 为准**（见 resolve_limit_date）：请求日期接口不遵守，
-    按它打戳会把上一交易日的池子记成今天。盘中拿到的是当日**未完成**的数，
-    这个如实标注（stale_days=0），页面那条口径告警本来就该出现。
+    **trade_days**：可选的交易日集合。给了才拦得住**法定节假日**这个坑 ——
+    节假日是工作日但休市，接口对那天返回 0/0，旧版把 0 当有效值收下，快照就会记
+    「涨停 0、跌停 0」，而跌停家数是杠杆层判级项，dt=0 会让杠杆层偏乐观。
+    周末有 weekday<5 挡着，节假日没有，只能靠日历。判据要同时满足「接口给 0/0」+
+    「日历里没有这天」，只满足一条都不拦（真实交易日也可能出现 0 涨停）。
     """
     cur = d or today_cn()
     tried = []
     for _ in range(back):
         if cur.weekday() < 5:
-            zt, qz = _limit_pool_one("getTopicZTPool", {"sort": "fbt:asc"}, cur)
-            dt, qd = _limit_pool_one("getTopicDTPool", {"sort": "fund:asc"}, cur)
+            zt, _q1 = _limit_pool_one("getTopicZTPool", {"sort": "fbt:asc"}, cur)
+            dt, _q2 = _limit_pool_one("getTopicDTPool", {"sort": "fund:asc"}, cur)
             tried.append(cur.isoformat())
             if zt is not None or dt is not None:
-                real = resolve_limit_date(qz or qd, cur, datetime.now(CN_TZ))
-                return {"date": real.strftime("%Y%m%d"), "zt": zt, "dt": dt,
-                        "tried": tried,
-                        "stale_days": max(0, (today_cn() - real).days)}
+                _empty = not zt and not dt
+                _off_cal = trade_days is not None and cur not in trade_days
+                if not (_empty and _off_cal):
+                    real = resolve_limit_date(cur, datetime.now(CN_TZ))
+                    return {"date": real.strftime("%Y%m%d"), "zt": zt, "dt": dt,
+                            "tried": tried,
+                            "stale_days": max(0, (today_cn() - real).days)}
         cur -= timedelta(days=1)
     return None
 
@@ -325,8 +330,14 @@ def fetch_limit_pools(d: date | None = None, back: int = 4) -> dict | None:
 # =========================================================
 # 6. 个股日线 → 均线状态（腾讯，前复权）
 # =========================================================
-def _one_ma(symbol: str, bars: int = 65) -> dict | None:
-    """新浪日线（不复权）。除权日会造成跳空，200 只里同日除权极少，对占比影响可忽略。"""
+def _one_ma(symbol: str, bars: int = 65, asof: date | None = None) -> dict | None:
+    """新浪日线（不复权）。除权日会造成跳空，200 只里同日除权极少，对占比影响可忽略。
+
+    **asof**：把 K 线截到某一天收盘，用来回溯补算历史广度。新浪只给"最近 N 根"，
+    所以 asof 越往前需要越多 bars（补算时自动放宽到 70 根，够 MA60 用）。
+    """
+    if asof is not None:
+        bars = max(bars, 70)
     r = _get("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData",
              {"symbol": symbol, "scale": 240, "ma": "no", "datalen": bars},
              headers={"Referer": "https://finance.sina.com.cn"}, timeout=12, retries=2)
@@ -334,6 +345,9 @@ def _one_ma(symbol: str, bars: int = 65) -> dict | None:
         return None
     try:
         rows = json.loads(r.text)
+        if asof is not None:
+            _cut = asof.isoformat()[:10]
+            rows = [x for x in rows if str(x.get("day") or "")[:10] <= _cut]
         if not rows:
             return None
         closes = [float(x["close"]) for x in rows if x.get("close")]
@@ -350,11 +364,18 @@ def _one_ma(symbol: str, bars: int = 65) -> dict | None:
         return None
 
 
-def fetch_ma_breadth(symbols: list[str], workers: int = 4) -> dict:
-    """对给定 symbol 列表算 MA20 / MA60 上方占比。失败标的单独计数，不进分母。"""
+def fetch_ma_breadth(symbols: list[str], workers: int = 4,
+                     asof: date | None = None) -> dict:
+    """对给定 symbol 列表算 MA20 / MA60 上方占比。失败标的单独计数，不进分母。
+
+    asof 用于回溯补算某一天的广度（见 _one_ma）。**不传就是"最新一根"**，
+    这在 15:05 抓快照时会踩坑：那天个股日线还没落定，算出来的广度是前一天的，
+    却盖着今天的戳。2026-12-08 的 47.59% 就是这么来的（真值 59.5%）。
+    """
     t0 = time.time()
+    _fn = (lambda s: _one_ma(s, asof=asof)) if asof is not None else _one_ma
     with ThreadPoolExecutor(workers) as ex:
-        res = list(ex.map(_one_ma, symbols))
+        res = list(ex.map(_fn, symbols))
     ok = [r for r in res if r]
     if not ok:
         return {"error": "全部失败", "tried": len(symbols), "ok": 0}
@@ -432,6 +453,20 @@ def snapshot_asof(idx: dict) -> date | None:
     return max(ds) if ds else None
 
 
+def cached_trade_days(name: str = "idx_hs300") -> set:
+    """从本地 CSV 读交易日历（不联网）。
+
+    两个用途：① 节假日判定（休市日接口给 0/0，见 fetch_limit_pools）；
+    ② 回溯补算历史广度（见 fetch_ma_breadth 的 asof）。读不到就返回空集，
+    调用方必须把空集当"不知道"，不能当"没有交易日"。
+    """
+    try:
+        df = pd.read_csv(CACHE / f"{name}.csv", parse_dates=["date"])
+        return set(df["date"].dt.date)
+    except Exception:
+        return set()
+
+
 def load_snapshot(d: date | None = None) -> dict | None:
     p = _cache_path("snap", d)
     if not p.exists():
@@ -460,8 +495,12 @@ def load_latest_snapshot() -> dict | None:
     return None
 
 
-def build_snapshot(breadth_n: int = 200) -> dict:
-    """抓取一次全量快照。任何子项失败 → 该字段为 None（上层判 unknown），不编造。"""
+def build_snapshot(breadth_n: int = 200, write: bool = True) -> dict:
+    """抓取一次全量快照。任何子项失败 → 该字段为 None（上层判 unknown），不编造。
+
+    write=False 时不落盘：`refresh_snapshot.py` 要先判断「今天到底有没有新交易数据」
+    再决定写不写 —— 法定节假日跑出来的是上一交易日的重复数据，写下去等于凭空多一期。
+    """
     snap: dict = {"fetched_at": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")}
 
     idx = {}
@@ -487,7 +526,15 @@ def build_snapshot(breadth_n: int = 200) -> dict:
         lst.to_csv(CACHE / "all_list.csv", index=False)
     snap["list_ok"] = lst is not None and not lst.empty
 
-    snap["limits"] = fetch_limit_pools()
+    # 涨跌停池：把刚抓到的指数日期当交易日历传进去，拦住「节假日接口返回 0/0」那个坑。
+    _td = set()
+    for _v in idx.values():
+        try:
+            if _v is not None and not _v.empty:
+                _td |= set(_v["date"].dt.date)
+        except Exception:
+            continue
+    snap["limits"] = fetch_limit_pools(trade_days=_td or None)
 
     # 中证一级行业：板块结构观察用。缺一两个不影响主判级，所以只记录 ok 状态。
     sec_ok = {}
@@ -509,7 +556,8 @@ def build_snapshot(breadth_n: int = 200) -> dict:
     # 但那种情况下上面的 checks 也会失败、不会提交，所以不会把错位的文件留在仓库里。
     asof = snapshot_asof(idx)
     snap["data_asof"] = asof.isoformat() if asof else None
-    save_snapshot(snap, asof)
+    if write:
+        save_snapshot(snap, asof)
     return snap
 
 

@@ -101,12 +101,26 @@ def _report(snap: dict, elapsed: float) -> list:
 
 def _build() -> int:
     t0 = time.time()
-    snap = D.build_snapshot()
+    # 先不落盘：要判断「今天到底有没有新交易数据」再决定写不写。
+    snap = D.build_snapshot(write=False)
     bad = _report(snap, time.time() - t0)
     if bad:
         print(f"\n数据不完整：{', '.join(bad)}")
         print("不提交快照，保留上一份可用数据（页面会显示数据过期提示）。")
         return 1
+
+    # 休市日（法定节假日）的坑：各源都返回上一交易日的重复数据，指数 as-of 停在昨天。
+    # 若照写不误，快照会按 as-of 命名 → 覆盖掉上一交易日那份，并把 fetched_at 刷成今天，
+    # 让「今天到底跑没跑成」变得看不出来。所以直接不写、退出 0（休市不该让工作流变红）。
+    today = D.today_cn()
+    asof = snap.get("data_asof")
+    if asof and asof != today.isoformat() and today.weekday() < 5:
+        print(f"\n今日（{today}）没有新的交易数据：指数 as-of 仍是 {asof}。")
+        print("  若今日是法定节假日 → 属正常，不生成快照（页面会显示上一交易日 + 休市说明）。")
+        print("  若今日本该交易 → 说明中证/两融当日数据没更新，等次日 08:45 补跑会重试。")
+        return 0
+    D.save_snapshot(snap, date.fromisoformat(asof) if asof else None)
+    print(f"已写入 {asof} 的快照。")
     return 0
 
 

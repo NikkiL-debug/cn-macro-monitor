@@ -21,14 +21,15 @@
     "stale_days": 0
   },
   "breadth": {
-    "ma20_pct": 51.34,
-    "ma60_pct": 47.59,
-    "valid20": 187,
-    "valid60": 187,
+    "ma20_pct": 59.5,
+    "ma60_pct": 51.0,
+    "valid20": 200,
+    "valid60": 200,
     "tried": 200,
-    "ok": 187,
-    "as_of": "2026-12-07",
-    "elapsed": 41.5
+    "ok": 200,
+    "as_of": "2026-12-08",
+    "elapsed": 46.4
   },
-  "done": true
+  "done": true,
+  "breadth_note": "回补：原值 as_of 12-07（15:05 抓取时日线未落定），2026-12-10 修正"
 }

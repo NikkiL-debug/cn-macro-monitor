@@ -274,7 +274,22 @@ _r = _fr(datetime(2026, 12, 12, 10, 0), date(2026, 12, 9))
 check("周六仍落后 2 天 → stale", (_r["lag_days"], _r["stale"]), (2, True))
 check("as-of 缺失 → 全部不报（不编造）",
       _fr(datetime(2026, 12, 11, 9, 0), None),
-      {"lag_days": None, "grace": False, "stale": False, "soft": False})
+      {"lag_days": None, "grace": False, "stale": False, "soft": False, "holiday": False})
+
+# 休市：工作日但日历里没有今天，且已过 19:30（中证 18:00 后才发当日数据，
+# 判早了会把正常交易日误判成休市）。休市不是故障，stale / soft 都要让位。
+_td_hol = {date(2026, 12, 9)}
+_r = _fr(datetime(2026, 12, 10, 21, 50), date(2026, 12, 9), _td_hol)
+check("休市日 21:50 -> holiday，不报 stale/soft",
+      (_r["holiday"], _r["stale"], _r["soft"]), (True, False, False))
+_r = _fr(datetime(2026, 12, 10, 19, 0), date(2026, 12, 9), _td_hol)
+check("19:00 不判休市（中证当日数据可能还没发）", _r["holiday"], False)
+_r = _fr(datetime(2026, 12, 10, 21, 50), date(2026, 12, 9),
+         {date(2026, 12, 9), date(2026, 12, 10)})
+check("日历里有今天 -> 不是休市（真落后，该给软提示）",
+      (_r["holiday"], _r["soft"]), (False, True))
+_r = _fr(datetime(2026, 12, 10, 21, 50), date(2026, 12, 9), None)
+check("没给日历 -> 不猜休市（宁可报落后）", _r["holiday"], False)
 
 print()
 print("=" * 64)
@@ -798,38 +813,49 @@ check("cn_hist 需要的符号在看板里齐全",
 
 print()
 print("=" * 64)
-print("[20] 涨跌停池的日期口径（2026-12-09 把 12-08 的池子标成今天）")
+print("[20] 涨跌停池的日期口径（2026-12-10 复核：date 有效，qdate 只是查询日）")
 print("=" * 64)
-# 东财 push2ex 不遵守 date 参数：传 20261208 也返回当日池子，只有 qdate 可信。
-# 旧版按请求日期打戳 → 08:02 那次抓取把 12-08 的 108 家涨停记成 12-09，
-# 页面挂出一条假的「涨停取 12-09、指数取 12-08」口径告警。
+# 实测：20261208→108/4、20261209→53/7、20261210→59/1、周末→0。
+# 上一版误判成"接口不理会 date、只有 qdate 可信"—— 那是因为我们永远在请求今天，
+# 而 qdate 恰好也等于今天。拿 qdate 当日期戳，按日期回补时就会把历史数据打成今天。
 import cn_data as _D  # noqa: E402
 
 _TZ = _D.CN_TZ
 _rl = _D.resolve_limit_date
-check("qdate 能解析（int 与 str）",
-      (_D._parse_qdate(20261209), _D._parse_qdate("20261209")), (date(2026, 12, 9), date(2026, 12, 9)))
-check("开盘前拿到「今天」的池子 -> 归到上一交易日",
-      _rl("20261209", date(2026, 12, 9), datetime(2026, 12, 9, 8, 2, tzinfo=_TZ)), date(2026, 12, 8))
-check("开盘前 qdate 就是昨天 -> 昨天",
-      _rl("20261208", date(2026, 12, 9), datetime(2026, 12, 9, 8, 2, tzinfo=_TZ)), date(2026, 12, 8))
-check("盘中 -> 今天（未完成数如实标注，不假装是收盘）",
-      _rl("20261209", date(2026, 12, 9), datetime(2026, 12, 9, 11, 11, tzinfo=_TZ)), date(2026, 12, 9))
-check("收盘后 -> 今天",
-      _rl("20261209", date(2026, 12, 9), datetime(2026, 12, 9, 19, 20, tzinfo=_TZ)), date(2026, 12, 9))
-check("qdate 缺失 -> 退回请求日期",
-      _rl(None, date(2026, 12, 9), datetime(2026, 12, 9, 19, 20, tzinfo=_TZ)), date(2026, 12, 9))
-check("qdate 优先于请求日期（请求 12-08 拿到 12-09 的池子）",
-      _rl("20261209", date(2026, 12, 8), datetime(2026, 12, 9, 19, 20, tzinfo=_TZ)), date(2026, 12, 9))
+check("收盘后请求今天 -> 今天",
+      _rl(date(2026, 12, 10), datetime(2026, 12, 10, 21, 40, tzinfo=_TZ)), date(2026, 12, 10))
+check("开盘前请求今天 -> 上一交易日（那时今天的池子还不存在）",
+      _rl(date(2026, 12, 10), datetime(2026, 12, 10, 8, 2, tzinfo=_TZ)), date(2026, 12, 9))
+check("盘中请求今天 -> 今天（未完成数如实标注，不假装是收盘）",
+      _rl(date(2026, 12, 10), datetime(2026, 12, 10, 11, 11, tzinfo=_TZ)), date(2026, 12, 10))
+check("按日期回补历史某天 -> 就是那天（不被 qdate 改成今天）",
+      _rl(date(2026, 12, 9), datetime(2026, 12, 10, 16, 40, tzinfo=_TZ)), date(2026, 12, 9))
+check("周末日期原样返回（跳过交给日历，不在这里猜）",
+      _rl(date(2026, 12, 6), datetime(2026, 12, 10, 16, 40, tzinfo=_TZ)), date(2026, 12, 6))
 
-# 归档里的快照也不能再出现「涨跌停日期比指数新一天」这种自相矛盾（12-09 那份已修正）
-_ls = json.loads((SRC.parent / "cache" / "snap_20261209.json").read_text(encoding="utf-8")) \
-    if (SRC.parent / "cache" / "snap_20261209.json").exists() else None
-if _ls:
-    check("12-09 快照：涨停日期不再领先指数",
-          _ls["limits"]["date"] <= "20261208", True)
-    check("12-09 快照：stale_days 与日期一致",
-          (_ls["limits"]["date"], _ls["limits"]["stale_days"]), ("20261208", 1))
+# 交易日历：节假日拦截靠它（工作日但休市，接口给 0/0，dt=0 会让杠杆层偏乐观）
+_td = _D.cached_trade_days()
+check_true("交易日历读得到（>2000 天）", len(_td) > 2000)
+check("日历里 12-09 是交易日", date(2026, 12, 9) in _td, True)
+check("日历里 12-06（周日）不是交易日", date(2026, 12, 6) in _td, False)
+
+# 归档里的快照不能再出现「涨跌停日期比指数新一天」这种自相矛盾
+# （2026-12-10 回补：12-09 那份原来装的是 12-08 的数据）
+_p09 = SRC.parent / "cache" / "snap_20261209.json"
+if _p09.exists():
+    _s09 = json.loads(_p09.read_text(encoding="utf-8"))
+    check("12-09 快照：数据日就是 12-09", _s09.get("data_asof"), "2026-12-09")
+    check("12-09 快照：涨跌停日期与数据日一致",
+          _s09["limits"]["date"], "20261209")
+    check_true("12-09 快照：涨跌停是收盘数（53/7），不是 12-08 的 108/4",
+               (_s09["limits"]["zt"], _s09["limits"]["dt"]) == (53, 7))
+    check("12-09 快照：广度 as-of 也必须是 12-09",
+          _s09["breadth"].get("as_of"), "2026-12-09")
+_p08 = SRC.parent / "cache" / "snap_20261208.json"
+if _p08.exists():
+    _s08 = json.loads(_p08.read_text(encoding="utf-8"))
+    check("12-08 快照：广度 as-of 已修正为 12-08（原值是 12-07）",
+          _s08["breadth"].get("as_of"), "2026-12-08")
 
 print()
 print("=" * 64)
