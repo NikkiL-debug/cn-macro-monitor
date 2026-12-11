@@ -617,13 +617,140 @@ check("空字典返回 None", _D3.snapshot_asof({}), None)
 _RS_SRC = (SRC.parent / "refresh_snapshot.py").read_text(encoding="utf-8")
 check_true("补跑模式存在", "--ensure-last" in _RS_SRC)
 check_true("补跑会核对数据日与目标日是否一致",
-           'data_asof' in _RS_SRC and "不是 {target}" in _RS_SRC)
+           'data_asof' in _RS_SRC and "里装的是 {da} 的数据" in _RS_SRC)
 # 2026-12-11：GitHub 把 12-10 21:40 与 12-11 08:45 两班整班跳过，数据停在 12-09。
 # 盘中补抓必须能"按日期"取涨跌停与广度，否则会把今天的半成品当成昨天收盘写进去。
 check_true("补抓模式存在（--asof）", "--asof" in _RS_SRC)
 _D_SRC = (SRC.parent / "cn_data.py").read_text(encoding="utf-8")
 check_true("build_snapshot 支持 asof（涨跌停按日期取）", "fetch_limit_pools(d=_want" in _D_SRC)
 check_true("build_snapshot 支持 asof（广度截到那天）", "fetch_ma_breadth(top[\"symbol\"].tolist(), asof=_want)" in _D_SRC)
+# 2026-12-11：数据日默认钉在指数 as-of 上。不钉的话，被 GitHub 拖到次日中午才跑的任务
+# 会把「今天上午的涨停池」配「昨天收盘的指数」写成缝合快照。
+check_true("不传 asof 时数据日钉在指数 as-of 上", "if _want is None:" in _D_SRC and "_want = _latest" in _D_SRC)
+
+print()
+print("=" * 64)
+print("[16f] --auto：定时任务入口（幂等，该建才建）")
+print("=" * 64)
+import refresh_snapshot as _RS  # noqa: E402
+
+check_true("--auto 模式存在", "--auto" in _RS_SRC)
+# 旧版 08:45 那班其实是空转：_build() 拿到 as-of=昨天 → 判定"今日没有新交易数据" → 不写。
+# 补往日必须显式放开这个守卫。
+check_true("_build 支持补往日（allow_prev）", "allow_prev" in _RS_SRC)
+
+_ed = _RS.expected_day
+check("周五 21:44 → 还是要周四的", _ed(datetime(2026, 12, 11, 21, 44)), date(2026, 12, 10))
+check("周五 21:45 → 要当天的", _ed(datetime(2026, 12, 11, 21, 45)), date(2026, 12, 11))
+check("周五 10:00 → 要周四的（盘中不许建今天的）", _ed(datetime(2026, 12, 11, 10, 0)), date(2026, 12, 10))
+check("周六 22:00 → 要周五的", _ed(datetime(2026, 12, 12, 22, 0)), date(2026, 12, 11))
+check("周日 10:00 → 要周五的", _ed(datetime(2026, 12, 13, 10, 0)), date(2026, 12, 11))
+check("周一 08:35 → 要上周五的", _ed(datetime(2026, 12, 14, 8, 35)), date(2026, 12, 11))
+# 与看板必须同分界：脚本在 21:45 之前就去建今天的，页面却还在催昨天的 → 自相矛盾
+_esd = ns["expected_snapshot_date"]
+_mismatch = [f"{d} {h:02d}:{m:02d}"
+             for d in (date(2026, 12, 11), date(2026, 12, 12), date(2026, 12, 14))
+             for h, m in ((0, 0), (8, 45), (12, 35), (19, 30), (21, 44), (21, 45), (23, 59))
+             if _ed(datetime(d.year, d.month, d.day, h, m))
+             != _esd(datetime(d.year, d.month, d.day, h, m))]
+check("与看板 expected_snapshot_date 分界一致", _mismatch, [])
+
+# snap_state：文件在 + 名字里的日期与 data_asof 一致 + checks 全过，三条缺一不可
+import shutil as _sh  # noqa: E402
+import tempfile as _tf  # noqa: E402
+
+_tmp = Path(_tf.mkdtemp())
+_GOOD = {"index_ok": {k: True for k in ("hs300", "zz500", "zz1000", "all_a")},
+         "y10_ok": True, "margin_ok": True, "list_ok": True,
+         "breadth": {"ok": 200, "tried": 200},
+         "limits": {"zt": 50, "dt": 3}, "data_asof": "2026-12-10"}
+_T = date(2026, 12, 10)
+
+
+class _StubD:
+    CACHE = _tmp
+
+
+_orig_d = _RS.D
+_RS.D = _StubD
+try:
+    check("缺文件 → 不完整", _RS.snap_state(_T)[0], False)
+    (_tmp / "snap_20261210.json").write_text(json.dumps(_GOOD), encoding="utf-8")
+    check("文件在且 checks 全过 → 可以收工", _RS.snap_state(_T), (True, "snap_20261210.json 已完整"))
+    _bad_name = dict(_GOOD, data_asof="2026-12-09")
+    (_tmp / "snap_20261210.json").write_text(json.dumps(_bad_name), encoding="utf-8")
+    check("名字对但里面是别的日子 → 不完整", _RS.snap_state(_T)[0], False)
+    _bad_ck = dict(_GOOD, margin_ok=False)
+    (_tmp / "snap_20261210.json").write_text(json.dumps(_bad_ck), encoding="utf-8")
+    check("checks 有失败项 → 不完整", _RS.snap_state(_T)[0], False)
+    (_tmp / "snap_20261210.json").write_text("{坏 json", encoding="utf-8")
+    check("文件读不了 → 不完整（不许崩）", _RS.snap_state(_T)[0], False)
+finally:
+    _RS.D = _orig_d
+    _sh.rmtree(_tmp, ignore_errors=True)
+
+# 工作流：三种触发必须都走同一个幂等入口，别又退回"按 schedule 分叉两个 step"
+_WF = (SRC.parent / ".github" / "workflows" / "daily_snapshot.yml").read_text(encoding="utf-8")
+check_true("工作流调用 --auto", "refresh_snapshot.py --auto" in _WF)
+check_true("工作流不再靠 IS_ENSURE_LAST 分叉", "env.IS_ENSURE_LAST" not in _WF)
+check_true("dispatch 默认 auto（外部定时器可只传 ref）", 'default: "auto"' in _WF)
+check_true("盘后那班不早于 21:45", '"45 13 * * 1-5"' in _WF)
+_TOOL = SRC.parent / "tools" / "dispatch_snapshot.py"
+check_true("本地触发脚本存在", _TOOL.exists())
+check_true("触发地址指向 dispatches 接口",
+           "/actions/workflows/{WORKFLOW}/dispatches" in _TOOL.read_text(encoding="utf-8"))
+
+# build_snapshot 不传 asof 时，涨跌停池与个股广度必须都按「指数 as-of」取。
+# 这条是 2026-12-11 修复的核心：以前按"今天"取，被拖到次日中午跑就会把今天上午的
+# 涨停池配昨天收盘的指数写成缝合快照。这里把联网函数全换成桩，只验参数传对了没。
+import cn_data as _D4  # noqa: E402
+
+_NAMES = ("fetch_index_history", "fetch_cn10y", "fetch_margin", "fetch_all_list",
+          "fetch_limit_pools", "fetch_ma_breadth")
+_orig_fn = {k: getattr(_D4, k) for k in _NAMES}
+_orig_cache = _D4.CACHE
+_tmp2 = Path(_tf.mkdtemp())
+_seen: dict = {}
+try:
+    _idx_df = pd.DataFrame({"date": pd.to_datetime(["2026-12-09", "2026-12-10"]),
+                            "close": [4000.0, 4010.0], "pe": [12.0, 12.1],
+                            "amount": [1e8, 2e8]})
+    _lst_df = pd.DataFrame({"symbol": ["sh600000"], "nmc": [1e11]})
+
+    def _fake_limit(d=None, **kw):
+        _seen["limit_d"] = d
+        return {"date": "20261210", "zt": 50, "dt": 3}
+
+    def _fake_breadth(symbols, asof=None, **kw):
+        _seen["breadth_asof"] = asof
+        return {"ma20_pct": 60.0, "ma60_pct": 55.0, "ok": 1, "tried": 1,
+                "as_of": str(asof)}
+
+    _D4.CACHE = _tmp2
+    _D4.fetch_index_history = lambda code, **kw: _idx_df.copy()
+    _D4.fetch_cn10y = lambda *a, **k: None
+    _D4.fetch_margin = lambda *a, **k: None
+    _D4.fetch_all_list = lambda *a, **k: _lst_df.copy()
+    _D4.fetch_limit_pools = _fake_limit
+    _D4.fetch_ma_breadth = _fake_breadth
+
+    _snap = _D4.build_snapshot(write=False)
+    check("不传 asof：涨跌停按指数 as-of 取", _seen.get("limit_d"), date(2026, 12, 10))
+    check("不传 asof：广度也截到指数 as-of", _seen.get("breadth_asof"), date(2026, 12, 10))
+    check("不传 asof：data_asof 就是指数 as-of", _snap.get("data_asof"), "2026-12-10")
+
+    _seen.clear()
+    _err = ""
+    try:
+        _D4.build_snapshot(write=False, asof="2026-12-09")
+    except ValueError as e:
+        _err = str(e)
+    check_true("显式 asof 与指数最新日不一致 → 报错（不许悄悄写错日子）", "不一致" in _err)
+finally:
+    _D4.CACHE = _orig_cache
+    for _k, _v in _orig_fn.items():
+        setattr(_D4, _k, _v)
+    _sh.rmtree(_tmp2, ignore_errors=True)
 
 # 节假日：涨停池给的是上一交易日 -> 不能拿上一交易日收盘冒充今天
 ns["fetch_rt_limits"] = lambda: {"date": "20261207", "zt": 51, "dt": 42}

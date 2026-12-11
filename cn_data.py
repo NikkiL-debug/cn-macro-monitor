@@ -505,6 +505,12 @@ def build_snapshot(breadth_n: int = 200, write: bool = True,
     asof="YYYY-MM-DD"：**补抓最新可用那天的缺口**。定时任务被 GitHub 延迟/跳过时用。
     它会按日期取涨跌停、把个股 K 线截到那天算广度 —— 否则盘中补抓会把「今天半成品」
     当成收盘数写进去（2026-12-10 就是这么把 12-09 的池子丢掉的）。
+
+    **asof 不传 = 自动钉在指数 as-of 上**（2026-12-11 起）。以前不传就按「今天」去取涨跌停
+    和个股日线，而这两样在盘中都是半成品：涨停池是实时快照、个股日线只走了一半。
+    定时任务被 GitHub 拖到次日中午才跑时（实测 15 小时延迟），写出来的快照就是
+    「指数取昨天收盘、涨跌停取今天上午」的缝合体。钉在指数 as-of 上之后，
+    数据日只有一个来源，延迟多久都不会串味。
     """
     snap: dict = {"fetched_at": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -539,10 +545,11 @@ def build_snapshot(breadth_n: int = 200, write: bool = True,
                 _td |= set(_v["date"].dt.date)
         except Exception:
             continue
-    # asof：显式指定数据日（补抓历史缺口用）。盘中跑时「今天」的池子只是半成品，
-    # 只有按日期取才能拿到那天的收盘数 —— 这就是 2026-12-10 那次补抓拿不到 12-09 的原因。
+    # asof：显式指定数据日（补抓历史缺口用）。不传则钉在指数 as-of 上（见函数头注释）。
     _want = date.fromisoformat(asof) if asof else None
     _latest = snapshot_asof(idx)
+    if _want is None:
+        _want = _latest
     if _want and _latest and _want != _latest:
         raise ValueError(f"指定的数据日 {_want} 与指数最新日 {_latest} 不一致："
                          f"补抓只能补「最新可用那天」，更早的缺口需要单独处理")

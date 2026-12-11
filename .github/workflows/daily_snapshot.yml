@@ -1,32 +1,39 @@
 name: Daily CN snapshot
 
-# 每天跑两次，都围绕"收盘口径的判级数据"：
+# 三道触发，按可靠性排序：
 #
-#   21:40 CST  全量     —— 两融（20:00–21:00 落地）之后一次性抓全：指数收盘 + PE + 10Y
-#                          + 两融 + 涨跌停 + 200 只个股广度。留 40 分钟余量。
-#   08:45 CST  盘前补跑 —— 只确认"上一个交易日"的快照是否完整：完整就退出，缺/残才重建。
+#   1) 外部定时器（cron-job.org）→ 调 workflow_dispatch API。准点，**主力**。
+#      配置见 README「外部触发器」。触发源在 Actions 里显示为 workflow_dispatch。
+#   2) GitHub 自带 schedule —— 免费额度的 best-effort，不可靠：
+#      2026-12-09 那班延迟 15 小时；2026-12-10 21:40 与 12-11 08:45 两班**整班跳过**。
+#      留着当兜底：`--auto` 幂等，重复触发只是秒退。
+#   3) 手动：Actions → Run workflow，或本地 `python tools/dispatch_snapshot.py`。
 #
-# 为什么合并成一次：19:20 那次拿到的杠杆层其实是昨天的两融（20:00 才发布），
-# 等于一天产两份成色不同的快照；不如只在数据齐了之后产一份。
+# 三种触发跑的是同一个入口 `refresh_snapshot.py --auto`：
+#   按当前时刻算出「此刻应该已经有哪天的快照」，那天完整就秒退（一个数据源都不碰），
+#   缺/残才重建。所以一晚上被触发五次，也只会有一次真抓取 —— 这正是外部定时器可以
+#   放心密集重试的前提。
+#
+# 为什么盘后选 21:45 而不是 21:40：两融（20:00–21:00 落地）之后留余量；而且它必须
+# **等于**看板 expected_snapshot_date 的分界线（21:45），否则会出现「页面说还该是
+# 昨天的快照、仓库里却已经有今天的」这种自相矛盾。
 #
 # 为什么补跑在 08:45 而不是 09:30：09:30 之后涨停池已经是当天的，而跌停家数是杠杆层
-# 判级项，开盘瞬间"跌停 0 家"会把杠杆层刷绿。08:45 时中证/两融/个股日线全是前一天的
-# 完整数据，涨跌停池也会被 resolve_limit_date 正确归到上一交易日。
-#
-# 为什么必须有补跑：GitHub 的定时任务延迟可达 15 小时（2026-12-10 实测，12-09 晚间
-# 两次任务拖到 12-10 上午才跑）。"晚上一定产出"这个假设不成立。
+# 判级项，开盘瞬间「跌停 0 家」会把杠杆层刷绿。08:45 时中证/两融/个股日线全是前一天的
+# 完整数据。（`--auto` 里还有一层保险：数据日钉在指数 as-of 上，涨跌停按那个日期取。）
 on:
   schedule:
-    - cron: "40 13 * * 1-5"   # 13:40 UTC = 21:40 CST，两融落地后一次性全量
+    - cron: "45 13 * * 1-5"   # 13:45 UTC = 21:45 CST，两融落地后一次性全量
     - cron: "45 0 * * 1-5"    # 00:45 UTC = 08:45 CST，次日盘前补跑
-  workflow_dispatch:          # 手动触发：默认全量
+  workflow_dispatch:          # 外部定时器 / 手动：默认 auto
     inputs:
       mode:
-        description: "运行模式（full=全量快照 / ensure-last=只补上一个交易日）"
+        description: "auto=按时刻自动判断（默认）/ full=强制盘后全量 / ensure-last=只补上一交易日"
         required: false
-        default: "full"
+        default: "auto"
         type: choice
         options:
+          - auto
           - full
           - ensure-last
 
@@ -40,8 +47,6 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
-    env:
-      IS_ENSURE_LAST: ${{ github.event.schedule == '45 0 * * 1-5' || github.event.inputs.mode == 'ensure-last' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -53,15 +58,19 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
-      # 盘前补跑：上一个交易日的快照完整就直接退出（不抓任何数据），缺/残才重建
-      - name: Ensure last session (pre-market)
-        if: env.IS_ENSURE_LAST == 'true'
-        run: python refresh_snapshot.py --ensure-last
-
-      # 盘后全量：只有数据齐全才退出 0；缺源会退出 1，让这一步变红、且不提交残缺快照
+      # 三种触发统一走这里。auto 会自己判断"该建哪天的"，所以不需要再按 schedule
+      # 分叉成两个 step（旧版靠 IS_ENSURE_LAST 环境变量分叉，08:45 那班其实一行都没写过）。
       - name: Build snapshot
-        if: env.IS_ENSURE_LAST != 'true'
-        run: python refresh_snapshot.py
+        env:
+          MODE: ${{ github.event.inputs.mode || 'auto' }}
+        run: |
+          set -e
+          echo "触发来源 = ${{ github.event_name }}   定时 = ${{ github.event.schedule }}   模式 = $MODE"
+          case "$MODE" in
+            full)        python refresh_snapshot.py ;;
+            ensure-last) python refresh_snapshot.py --ensure-last ;;
+            *)           python refresh_snapshot.py --auto ;;
+          esac
 
       # 历史判级归档：用 CSV 回溯 2016 至今的判级，落盘 cache/state_hist.json。
       # 两种模式都跑（补跑若真重建了快照，归档也得跟着更新；没重建时是无 diff 的幂等重算）。

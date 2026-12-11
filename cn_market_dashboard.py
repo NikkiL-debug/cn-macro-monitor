@@ -32,7 +32,7 @@ cn_market_dashboard.py — A 股宏观状态与杠杆情绪看板
   1) 行动条标签按时段动态切换（今日纪律 / 昨日纪律 / 明日纪律）；
   2) 去掉盘中 60s 自动轮询，盘中不展示波动的涨跌停家数（仍保留节假日校验）；
   3) decide() 文案全部改为「宽基 + 行业指数」低频纪律，去掉个股做T/止损与融资盘指令；
-  4) 新鲜度与两融滞后提示适配「21:40 全量 + 次日 08:45 补跑」调度。
+  4) 新鲜度与两融滞后提示适配「21:45 全量（外部定时器三轮）+ 次日补跑」调度。
 """
 from __future__ import annotations
 
@@ -1862,7 +1862,8 @@ def _prev_weekday(d: date) -> date:
 def expected_snapshot_date(now: datetime) -> date:
     """「此刻应该已经有哪天的快照」。
 
-    调度是「21:40 全量 + 次日 08:45 补跑」（2026-12 改，原来 19:20/21:10 两班已合并），
+    调度是「外部定时器 21:45 全量（22:00 / 22:30 各重试一次）+ 次日 08:35 / 08:45 补跑」
+    （2026-12 改，原来 19:20/21:10 两班已合并），
     所以分界线在 **21:45**：那之后才要求当天的快照，之前只要求上一工作日的。
     旧版写的是 20:00，会让 20:00–21:45 之间误以为"今天的快照该有了"。
 
@@ -1886,7 +1887,8 @@ def freshness(now: datetime, idx_asof: date | None, trade_days: set | None = Non
     三个关键判断：
     1) 基准是**指数 as-of**，不是快照抓取时刻 —— 判级吃的是指数收盘，
        快照只是容器（2026-12 之前快照还按运行日命名，两者能差一天）。
-    2) **宽限期**：21:40 那次可能还在跑（GitHub 会延迟数小时），08:45 的补跑也还没到。
+    2) **宽限期**：21:45 那次可能还在跑（外部定时器还有 22:00 / 22:30 两轮重试），
+       次日的补跑也还没到。
        宽限期内落后 1 天属正常流程，不报警；只有两道都没兜住才 stale。
     3) **休市**：法定节假日是工作日但不开市，指数 as-of 会停在节前最后一个交易日，
        按"落后 N 个工作日"去报就会整个假期挂着红条。判据是「日历里没有今天」，
@@ -2009,15 +2011,16 @@ def render_pull_entry(tag: str) -> None:
     """
     if not _admin_password():
         st.markdown(
-            '<div class="lag-note" style="margin-top:4px;">自动任务由 GitHub Actions 更新。'
-            '如果它没跑成（免费 cron 延迟可达十几小时，偶尔整班跳过），可以到仓库的 '
-            '<b>Actions → Daily CN snapshot → Run workflow</b> 手动触发；'
-            '补抓某一天也可以用 <code>python refresh_snapshot.py --asof YYYY-MM-DD</code>。</div>',
+            '<div class="lag-note" style="margin-top:4px;">快照由外部定时器（21:45 / 22:00 / 22:30）'
+            '与 GitHub Actions 双重触发；两路都没成时这里会一直挂着。要立刻补，去 '
+            '<b>Actions → Daily CN snapshot → Run workflow</b>（mode 留 auto），'
+            '或本地跑 <code>python tools/dispatch_snapshot.py</code>；'
+            '补某一天用 <code>python refresh_snapshot.py --asof YYYY-MM-DD</code>。</div>',
             unsafe_allow_html=True,
         )
         return
     with st.expander("数据没更新？手动拉取一次（约 3–5 分钟）", expanded=False):
-        st.caption("补跑是 08:45 那次；如果它也失败了（GitHub 定时任务会延迟数小时），"
+        st.caption("补跑是次日 08:35 / 08:45 那两次；如果它也失败了（GitHub 定时任务会延迟数小时），"
                    "这里可以现场抓一次。抓到的快照按数据日命名，不会污染历史。")
         pull_latest(tag)
 
@@ -2084,16 +2087,16 @@ elif _stale:
         f'<div class="stale-bar">⚠ 数据没更新到最近交易日：判级仍用 '
         f'<b>{_idx_asof}</b> 收盘，应到 <b>{_want}</b> 但没拿到（落后 {_lag_days} 个工作日）'
         f' · 最近一次快照 {_fetch_at} · {_lim_note} · '
-        f'Actions 应在工作日 21:40 全量、次日 08:45 补跑；'
+        f'快照由外部定时器（工作日 21:45 / 22:00 / 22:30）与 GitHub Actions 双重触发；'
         f'若今天是法定节假日，19:30 之后这条会改成「今日休市」的说明</div>',
         unsafe_allow_html=True,
     )
     # 侧边栏默认收起，藏在里面的按钮等于没有 —— 落后时把入口摆到正文里。
     render_pull_entry("main")
 elif _lag_soft:
-    _soft = ("今晚 21:40 的全量任务可能还在跑（GitHub 定时任务会延迟数小时）"
+    _soft = ("今晚 21:45 的全量任务可能还在跑（外部定时器还有 22:00 / 22:30 两轮重试）"
              if _hm_now >= 2145 else
-             "08:45 的补跑还没到；若它也失败，这里会变成可手动拉取的提示")
+             "次日 08:35 / 08:45 的补跑还没到；若它也失败，这里会变成可手动拉取的提示")
     st.markdown(
         f'<div class="lag-note">当前展示 <b>{_fetch_at}</b> 的收盘数据（{_idx_asof} 口径）'
         f' · {_soft} · 若今日休市则属正常</div>',
@@ -2103,7 +2106,7 @@ elif _lag_soft:
 if _mg_lag is not None and _mg_lag >= 1:
     st.markdown(
         f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 天）——'
-        f'两融是 T 日 20:00–21:00 发布，21:40 那次全量能拿到当日值；在此之前杠杆层用前一交易日口径</div>',
+        f'两融是 T 日 20:00–21:00 发布，21:45 那次全量能拿到当日值；在此之前杠杆层用前一交易日口径</div>',
         unsafe_allow_html=True,
     )
 
@@ -2138,13 +2141,13 @@ st.markdown(f'<div class="note" style="margin:-2px 0 10px 4px;">{DEC["detail"]}<
 # 放在实时行情条下面会被读成在解释那条行情（用户 2026-12-10 明确指出）。
 if _rt_mode == "close":
     # 当日收盘价已经有了，就别说「口径不一致」这种吓人的话，直接讲清楚哪块更新了。
-    # 涨跌停必须单独写它的 as-of：它是快照里的数，跟着 21:40 那次跑，不是跟着行情走。
+    # 涨跌停必须单独写它的 as-of：它是快照里的数，跟着 21:45 那次跑，不是跟着行情走。
     # 原来这里一句「行情与涨跌停已更新至今天收盘」，在快照还没到那天时是假话。
     _lim_txt = (f'、涨跌停 {_lim_asof.strftime("%m-%d")}' if _lim_asof else "")
     st.markdown(
         f'<div class="lag-note"><b>判级仍用 {_idx_asof} 收盘</b> —— 行情已到 '
         f'{_now_rt.strftime("%m-%d")} 收盘{_lim_txt}，但中证滚动 PE（ERP）与两融要等 18:00 后、'
-        f'广度要等个股日线落盘，齐了由 21:40 的 Actions 统一进快照；'
+        f'广度要等个股日线落盘，齐了由 21:45 的 Actions 统一进快照；'
         f'所以上面这条纪律按 <b>{_idx_asof}</b> 收盘定调</div>',
         unsafe_allow_html=True,
     )

@@ -1,19 +1,25 @@
 """refresh_snapshot.py — 离线生成一份快照，并校验完整度。
 
-两种模式
+四种模式
 --------
+`python refresh_snapshot.py --auto`          **定时任务入口**（默认）：按此刻该有哪天快照，
+                                           已完整就秒退，缺/残才重建。幂等，重复触发安全。
 `python refresh_snapshot.py`               盘后全量：抓取并生成当日（数据日）快照
-`python refresh_snapshot.py --ensure-last` 次日盘前补跑：只确认"上一个交易日"的快照完整，
-                                           完整就直接退出，缺/残才重建
-`python refresh_snapshot.py --asof DATE`   补抓最新可用那天的缺口（定时任务被 GitHub
-                                           延迟/跳过时手动用），按日期取涨跌停与广度
+`python refresh_snapshot.py --ensure-last` 只确认"上一个交易日"的快照完整，缺/残才重建
+`python refresh_snapshot.py --asof DATE`   补抓最新可用那天的缺口（手动用），按日期取涨跌停与广度
 
-为什么要补跑
-------------
-2026-12-10 实测：GitHub 的定时任务延迟可达 **15 小时**（12-09 晚间的两次盘后任务拖到
-12-10 上午才跑）。所以"晚上一定产出快照"这个假设不成立，必须在次日开盘前兜一次。
-补跑放在 **08:45**（开盘前）而不是 09:30：09:30 之后涨停池已经是当天的了，而跌停家数是
-杠杆层判级项，开盘瞬间"跌停 0 家"会直接把杠杆层刷绿。
+为什么要有 --auto
+-----------------
+GitHub 的定时任务不可靠：2026-12-09 那班延迟 **15 小时**（晚上 21:40 的任务拖到次日上午才跑），
+2026-12-10 21:40 与 12-11 08:45 两班**整班跳过**，数据直接停在 12-09。而延迟本身还会制造
+第二种错：次日中午才跑的任务会把「今天上午的涨停池」配「昨天收盘的指数」写成一份缝合快照。
+
+所以触发方式改成「外部定时器（cron-job.org）准点调 workflow_dispatch，GitHub 自带 schedule
+当兜底」，并且**所有触发都跑同一个入口 `--auto`**：
+  1) 按此刻算出「应该已经有哪天的快照」（21:45 之后要今天的，之前要上一工作日的）；
+  2) 那天已经完整 → 立刻退出，一个数据源都不碰（所以一晚上触发五次只会有一次真抓取）；
+  3) 缺/残 → 重建。重建时数据日由指数 as-of 决定（见 cn_data.build_snapshot），
+     涨跌停和个股广度都按那一天取，所以无论几点跑都不会串味。
 
 为什么要有校验
 --------------
@@ -21,18 +27,23 @@ Actions 跑在海外机房，访问中证/中债/新浪可能偶发超时。若�
 页面会悄悄变成"全是灰灯"而没人发现。所以这里只在核心源齐全时才返回 0（允许提交）；
 否则返回 1，让工作流变红并保留上一份好数据 —— 页面会显示"数据过期"而不是假装正常。
 
-退出码：0 可提交 / 1 数据不完整
+退出码：0 可提交（含"已完整，无需抓取"）/ 1 数据不完整
 """
 from __future__ import annotations
 
 import json
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import cn_data as D
 
 MIN_BREADTH = 120          # 广度样本低于此值视为不可用（目标 200）
+
+# 「此刻该有今天快照」的分界线，与看板 expected_snapshot_date 的 21:45 必须一致：
+# 页面在 21:45 之后才开始催当天的快照，脚本要是在 21:45 之前就去建今天的，
+# 就会出现「页面说还该是昨天的、仓库里却已经有今天的」这种自相矛盾。
+SETTLED_HM = 2145
 
 
 def _margin_asof() -> str:
@@ -101,7 +112,15 @@ def _report(snap: dict, elapsed: float) -> list:
     return [k for k, v in checks.items() if not v]
 
 
-def _build(asof: str | None = None) -> int:
+def _build(asof: str | None = None, allow_prev: bool = False) -> int:
+    """抓一次全量并决定要不要落盘。
+
+    **allow_prev**：允许写「数据日早于今天」的快照。盘后全量时它必须为 False ——
+    节假日各源都返回上一交易日的重复数据，照写会覆盖掉上一交易日那份、把 fetched_at
+    刷成今天，让「今天到底跑没成」变得看不出来。但**补往日**时它必须为 True：
+    08:45 的补跑拿到的 as-of 一定是昨天，不放开就永远写不进去（旧版就卡在这里，
+    所谓的"盘前补跑"其实一行都没写过，只在日志里说"今日没有新的交易数据"）。
+    """
     t0 = time.time()
     # 先不落盘：要判断「今天到底有没有新交易数据」再决定写不写。
     snap = D.build_snapshot(write=False, asof=asof)
@@ -122,7 +141,7 @@ def _build(asof: str | None = None) -> int:
     # 让「今天到底跑没跑成」变得看不出来。所以直接不写、退出 0（休市不该让工作流变红）。
     today = D.today_cn()
     asof_day = snap.get("data_asof")
-    if asof_day and asof_day != today.isoformat() and today.weekday() < 5:
+    if asof_day and asof_day != today.isoformat() and today.weekday() < 5 and not allow_prev:
         print(f"\n今日（{today}）没有新的交易数据：指数 as-of 仍是 {asof_day}。")
         print("  若今日是法定节假日 → 属正常，不生成快照（页面会显示上一交易日 + 休市说明）。")
         print(f"  若今日本该交易 → 说明中证/两融当日数据没更新，可手动补抓："
@@ -140,34 +159,69 @@ def _prev_weekday(d: date) -> date:
     return d
 
 
-def _ensure_last() -> int:
-    """次日盘前补跑：上一个交易日的快照完整就什么都不做。
+def expected_day(now: datetime) -> date:
+    """「此刻应该已经有哪天的快照」。与看板 expected_snapshot_date 同一分界（21:45）。
 
-    判据是**文件是否存在 + 内部 checks 是否全过**，不是"跑没跑过"——
-    因为文件可能来自一次中途失败的运行，存在但不完整。
+    21:45 之后要当天的；其余时刻（含整个周末、周一早盘）要上一工作日的。
+    分界不能提前到"数据落地时刻"（中证 18:00、两融 20:00）：那会让页面和脚本对
+    「今天该不该有快照」给出不同答案，一个催、一个不建。
     """
-    target = _prev_weekday(D.today_cn())
+    hm = now.hour * 100 + now.minute
+    if now.weekday() < 5 and hm >= SETTLED_HM:
+        return now.date()
+    return _prev_weekday(now.date())
+
+
+def snap_state(target: date) -> tuple[bool, str]:
+    """目标日的快照是否「可以收工」。返回 (是否完整, 人话原因)。
+
+    判据是**文件在 + 文件名的日期与内部 data_asof 一致 + checks 全过**，不是"跑没跑过"——
+    文件可能来自一次中途失败的运行，存在但不完整；也可能名字对、里面装的是别的日子
+    （2026-12-10 之前按运行日命名的老毛病）。
+    """
     p = D.CACHE / f"snap_{target:%Y%m%d}.json"
-    if p.exists():
-        try:
-            snap = json.loads(p.read_text(encoding="utf-8"))
-            # 光有文件不够：文件名的日期必须和里面的数据日一致。
-            # 2026-12-10 之前快照按运行日命名，snap_20261209.json 里装的其实是 12-08 的数据，
-            # 只查 checks 会放行这种错位的文件。
-            da = str(snap.get("data_asof") or "")
-            if da and da != target.isoformat():
-                print(f"{p.name} 的数据日是 {da}，不是 {target} → 重建")
-                return _build()
-            bad = [k for k, v in _checks(snap).items() if not v]
-            if not bad:
-                print(f"{target} 的快照已完整（{p.name}），补跑无需重建。")
-                return 0
-            print(f"{p.name} 存在但不完整：{', '.join(bad)} → 重建")
-        except Exception as e:
-            print(f"{p.name} 读取失败（{e}）→ 重建")
-    else:
-        print(f"缺 {p.name}（{target} 的快照没生成）→ 重建")
-    return _build()
+    if not p.exists():
+        return False, f"缺 {p.name}"
+    try:
+        snap = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        return False, f"{p.name} 读取失败（{e}）"
+    da = str(snap.get("data_asof") or "")
+    if da and da != target.isoformat():
+        return False, f"{p.name} 里装的是 {da} 的数据"
+    bad = [k for k, v in _checks(snap).items() if not v]
+    if bad:
+        return False, f"{p.name} 不完整：{', '.join(bad)}"
+    return True, f"{p.name} 已完整"
+
+
+def _run_for(target: date, now: datetime) -> int:
+    """目标日的快照齐了就不抓；不齐就重建。--auto 与 --ensure-last 共用这一段。"""
+    ok, why = snap_state(target)
+    if ok:
+        print(f"目标数据日 {target}：{why} → 本轮不抓取（{now:%m-%d %H:%M}）。")
+        return 0
+    print(f"目标数据日 {target}：{why} → 重建（{now:%m-%d %H:%M}）。")
+    # 目标日早于今天 = 补往日：必须允许写"数据日 != 今天"的快照，否则永远写不进去。
+    return _build(allow_prev=(target != now.date()))
+
+
+def _auto() -> int:
+    """定时任务入口：按此刻该有的快照日决定做什么，幂等。
+
+    一个晚上触发五次也只会有一次真抓取：第一次建成之后，后面四次都在
+    `snap_state` 那一关就退出了，连一个 HTTP 请求都不发。
+    """
+    now = datetime.now(D.CN_TZ)
+    target = expected_day(now)
+    print(f"[auto] 触发时刻 {now:%Y-%m-%d %H:%M} CST   目标数据日 {target}")
+    return _run_for(target, now)
+
+
+def _ensure_last() -> int:
+    """只补上一个交易日（手动兜底；定时任务已改走 --auto）。"""
+    now = datetime.now(D.CN_TZ)
+    return _run_for(_prev_weekday(now.date()), now)
 
 
 def main() -> int:
@@ -179,6 +233,8 @@ def main() -> int:
         return _build(asof=sys.argv[i + 1])
     if "--ensure-last" in sys.argv:
         return _ensure_last()
+    if "--auto" in sys.argv:
+        return _auto()
     return _build()
 
 

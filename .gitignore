@@ -10,6 +10,7 @@ venv/
 
 # 本地密钥，绝不能提交
 .streamlit/secrets.toml
+.gh_token
 
 # 一次性探测脚本与交付文档不入库
 _*.py

@@ -169,8 +169,12 @@ PE(沪深300)    p10 11.37 / p50 13.08 / p75 14.34 / p90 15.28
 
 ```bash
 # 生成一份完整快照（实测约 245 秒；广度 200 只占其中 ~70 秒）
-py refresh_snapshot.py     # 带完整度校验，缺源返回 1
-py cn_data.py              # 或忽略校验，直接抓
+py refresh_snapshot.py --auto   # 定时任务用的入口：该建就建，已经齐了就秒退
+py refresh_snapshot.py          # 强制盘后全量，带完整度校验，缺源返回 1
+py cn_data.py                   # 或忽略校验，直接抓
+
+# 从本地触发一次云端 Actions（需要 PAT，见「外部触发器」）
+py tools/dispatch_snapshot.py --check
 
 # 起看板
 py -m streamlit run cn_market_dashboard.py --server.port 8601
@@ -222,27 +226,36 @@ Python 版本可在 Advanced settings 里选 3.12；`requirements.txt` 已声明
 
 ### 4. 数据怎么保持新鲜
 
-`.github/workflows/daily_snapshot.yml` 每周一到周五跑**两次**（2026-12 改版）：
+数据由 `.github/workflows/daily_snapshot.yml` 每周一到周五产出，**三种触发跑同一个入口**
+`refresh_snapshot.py --auto`：
 
-```
-21:40 CST  全量     python refresh_snapshot.py
-                    → 两融（20:00–21:00 落地）之后一次性抓全：指数收盘 + PE + 10Y
-                      + 两融 + 涨跌停 + 200 只个股广度，留 40 分钟余量
-08:45 CST  盘前补跑 python refresh_snapshot.py --ensure-last
-                    → 只确认「上一个交易日」的快照完整：完整就退出（不抓任何数据），
-                      缺/残才重建。放在开盘前是因为 09:30 之后涨停池已是当天的，
-                      而跌停家数是杠杆层判级项，开盘瞬间「跌停 0 家」会把杠杆层刷绿
+| 触发 | 时刻（CST） | 说明 |
+|---|---|---|
+| 外部定时器（cron-job.org） | 21:45 / 22:00 / 22:30 | **主力**。准点，失败还有两次重试 |
+| 外部定时器 | 08:35 / 09:35 / 12:35 | 次日兜底 + 午间兜底 |
+| GitHub 自带 `schedule` | 21:45 / 08:45 | **兜底**。免费额度下是 best-effort，见下 |
+| 手动 | 任意 | Actions → Run workflow，或 `python tools/dispatch_snapshot.py` |
 
-两者都会：
-  ├─ 六项核心源齐全 → 提交进仓库 → 页面下次访问自动读到新数据
-  └─ 有源缺失      → 退出码 1、工作流变红、不提交 → 页面保留上一份并显示"数据过期"
-```
+`--auto` 做的事：按此刻算出「应该已经有哪天的快照」（21:45 之后要当天的，之前要上一工作日的），
+那天**已经完整就立刻退出、一个数据源都不碰**，缺/残才重建。所以一晚上被触发五次也只会有
+一次真抓取——这是外部定时器可以放心密集重试的前提，也让 GitHub 那两班延迟十几小时才跑时
+只是空转一次。
 
-**为什么必须有 08:45 补跑**：GitHub 的定时任务延迟可达 **15 小时**（2026-12-10 实测：
-12-09 晚间的两次盘后任务拖到 12-10 上午 09:34 / 12:04 才跑，那天整晚页面都是早上的数据）。
-"晚上一定产出"这个假设不成立，所以要在次日开盘前兜一次。
+**为什么不再只靠 GitHub 的 `schedule`**：它是 best-effort，实测两次翻车——
+2026-12-09 那班延迟 **15 小时**（晚上 21:40 的任务拖到次日上午 09:34 / 12:04 才跑，
+那天整晚页面都是早上的数据）；2026-12-10 21:45 与 12-11 08:45 两班**整班跳过**，
+数据直接停在 12-09。延迟本身还会制造第二种错：次日中午才跑的任务会把「今天上午的涨停池」
+配「昨天收盘的指数」写成一份缝合快照。
 
-**为什么合并成一次晚间跑**：19:20 那次拿到的杠杆层其实是昨天的两融（20:00 才发布），
+**根治办法是把数据日钉在指数 as-of 上**（`build_snapshot` 的默认行为）：涨跌停池按那个日期
+取、个股日线截到那个日期算广度。于是无论几点跑、延迟多久，一份快照里的所有数字都属于同一天。
+（中证指数历史里没有当日盘中行——2026-12-11 10:57 实测六个指数最新都还是 12-10，所以
+指数 as-of 就是「最近一个已收盘交易日」，可信。）
+
+**为什么补跑在 08:45 而不是 09:30**：09:30 之后涨停池已经是当天的，而跌停家数是杠杆层
+判级项，开盘瞬间「跌停 0 家」会把杠杆层刷绿。
+
+**为什么晚间合并成一次**：19:20 那次拿到的杠杆层其实是昨天的两融（20:00 才发布），
 等于一天产两份成色不同的快照。不如只在数据齐了之后产一份。
 
 **快照按「数据日」命名，不按运行日**（`snapshot_asof`）。补跑发生在第二天早上，
@@ -253,8 +266,10 @@ Python 版本可在 Advanced settings 里选 3.12；`requirements.txt` 已声明
 上一交易日的重复数据，指数 as-of 停在节前。如果照写不误，快照会按 as-of 命名 → 覆盖掉
 上一交易日那份、把 `fetched_at` 刷成今天，让"今天到底跑没跑成"变得看不出来。所以：
 
-- `refresh_snapshot.py` 发现 `data_asof != 今天` 且今天是工作日 → **直接退出 0、不写快照**
-  （休市不该让工作流变红）；次日 08:45 的补跑会再确认一次；
+- `refresh_snapshot.py` 在**盘后全量**模式下发现 `data_asof != 今天` 且今天是工作日
+  → 直接退出 0、不写快照（休市不该让工作流变红）；但**补往日**模式（`--auto` 在
+  21:45 之前、`--ensure-last`）必须允许写早于今天的 as-of，否则盘前补跑永远写不进去
+  ——2026-12-11 之前就是这样，08:45 那班日志里写着"今日没有新的交易数据"，一行都没写过；
 - `fetch_limit_pools(trade_days=...)` 用交易日历拦住**接口在节假日返回 0/0** 这个坑
   —— 旧版把 0 当有效值收下，快照会记「涨停 0、跌停 0」，而跌停家数是杠杆层判级项，
   `dt=0` 会让杠杆层偏乐观。周末有 `weekday<5` 挡着，节假日没有，只能靠日历；
@@ -273,9 +288,66 @@ Python 版本可在 Advanced settings 里选 3.12；`requirements.txt` 已声明
 
 所以：中证 PE 在 18:03–19:15 之间落地，**两融是最后落地的那个**（19:15 还没有）。
 只跑一次的话，选早了就会出现「某项是昨天的、却盖着今天的时间戳」。
-**21:40 是唯一能让所有源都到位的时间点**，再配次日 08:45 的补跑兜 GitHub 的延迟。
+**21:45 是唯一能让所有源都到位的时间点**，再配次日 08:35 / 09:35 的补跑兜延迟。
 
-也可以在 Actions 页面点 **Run workflow** 手动触发一次。
+#### 外部触发器（cron-job.org，免费）
+
+GitHub 的 `schedule` 不可靠，所以让它当一个**免费的 HTTP 客户端**：到点 POST 一下
+GitHub 的 `workflow_dispatch` 接口。这条路不经过 GitHub 的调度队列，准点。
+
+**1. 建令牌**（GitHub → Settings → Developer settings → Personal access tokens → **Fine-grained tokens**）
+
+| 项 | 值 |
+|---|---|
+| Repository access | Only select repositories → `cn-macro-monitor` |
+| Permissions | **Actions: Read and write**（其余全部 None，不需要 Contents 写） |
+| Expiration | 自定；到期前换新并同步更新 cron-job.org 的头 |
+
+`workflow_dispatch` 要的就是 Actions write。401/403 基本都是权限没给到 write。
+
+**2. 先本地验证令牌**（配错时 cron-job.org 只会静默 401，很难查）
+
+```bash
+python tools/dispatch_snapshot.py --check     # 只读，不触发
+python tools/dispatch_snapshot.py             # 触发一次 auto
+python tools/dispatch_snapshot.py --mode full --wait
+```
+
+令牌可以放 `--token`、环境变量 `GH_TOKEN`，或项目根目录的 `.gh_token`（已 gitignore）。
+`--check` 通过就说明同一套请求头在 cron-job.org 里也能用。
+
+**3. 在 cron-job.org 建 4 个 job**（Create cronjob，Timezone 选 **Asia/Shanghai**）
+
+公共部分：
+
+- **URL**：`https://api.github.com/repos/NikkiL-debug/cn-macro-monitor/actions/workflows/daily_snapshot.yml/dispatches`
+- **Request method**：`POST`
+- **Headers**：
+  ```
+  Authorization: Bearer github_pat_你的令牌
+  Accept: application/vnd.github+json
+  X-GitHub-Api-Version: 2022-11-28
+  Content-Type: application/json
+  ```
+- **Request body**：`{"ref":"main","inputs":{"mode":"auto"}}`
+
+| # | 时刻（CST） | cron 表达式 | 作用 |
+|---|---|---|---|
+| 1 | 21:45 | `45 21 * * 1-5` | 主班：两融落地后全量 |
+| 2 | 22:00 / 22:30 | `0,30 22 * * 1-5` | 重试（源晚发或第一班失败） |
+| 3 | 08:35 / 09:35 | `35 8,9 * * 1-5` | 次日兜底（前一晚整班丢了也能补回来） |
+| 4 | 12:35 | `35 12 * * 1-5` | 午间兜底（前两班全丢时） |
+
+`inputs.mode` 也可以不传，省略即 `auto`。**不要传 `full`**：`full` 会跳过"已经完整就退出"
+的幂等判断，每次触发都真抓一遍 5 分钟。
+
+**4. 验证**：cron-job.org 的执行日志里应该看到 **204**（GitHub 对 dispatch 的成功返回是空
+204，不是 200）。仓库 Actions 里对应时刻会出现来源为 `workflow_dispatch` 的运行；
+如果那次快照本来就齐，日志会写「目标数据日 … → 本轮不抓取」，几秒结束。
+
+**5. 保留 `schedule` 的理由**：外部服务挂了、令牌过期，GitHub 自己那两班还能兜一下；
+反过来 GitHub 延迟十几小时时，外部那班早就把活干完了，晚到的那班在 `--auto` 里秒退。
+两边都便宜，没必要二选一。
 
 ### 5. 部署后必须验的一件事
 
