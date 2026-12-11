@@ -495,11 +495,16 @@ def load_latest_snapshot() -> dict | None:
     return None
 
 
-def build_snapshot(breadth_n: int = 200, write: bool = True) -> dict:
+def build_snapshot(breadth_n: int = 200, write: bool = True,
+                   asof: str | None = None) -> dict:
     """抓取一次全量快照。任何子项失败 → 该字段为 None（上层判 unknown），不编造。
 
     write=False 时不落盘：`refresh_snapshot.py` 要先判断「今天到底有没有新交易数据」
     再决定写不写 —— 法定节假日跑出来的是上一交易日的重复数据，写下去等于凭空多一期。
+
+    asof="YYYY-MM-DD"：**补抓最新可用那天的缺口**。定时任务被 GitHub 延迟/跳过时用。
+    它会按日期取涨跌停、把个股 K 线截到那天算广度 —— 否则盘中补抓会把「今天半成品」
+    当成收盘数写进去（2026-12-10 就是这么把 12-09 的池子丢掉的）。
     """
     snap: dict = {"fetched_at": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -534,7 +539,14 @@ def build_snapshot(breadth_n: int = 200, write: bool = True) -> dict:
                 _td |= set(_v["date"].dt.date)
         except Exception:
             continue
-    snap["limits"] = fetch_limit_pools(trade_days=_td or None)
+    # asof：显式指定数据日（补抓历史缺口用）。盘中跑时「今天」的池子只是半成品，
+    # 只有按日期取才能拿到那天的收盘数 —— 这就是 2026-12-10 那次补抓拿不到 12-09 的原因。
+    _want = date.fromisoformat(asof) if asof else None
+    _latest = snapshot_asof(idx)
+    if _want and _latest and _want != _latest:
+        raise ValueError(f"指定的数据日 {_want} 与指数最新日 {_latest} 不一致："
+                         f"补抓只能补「最新可用那天」，更早的缺口需要单独处理")
+    snap["limits"] = fetch_limit_pools(d=_want, trade_days=_td or None)
 
     # 中证一级行业：板块结构观察用。缺一两个不影响主判级，所以只记录 ok 状态。
     sec_ok = {}
@@ -547,17 +559,18 @@ def build_snapshot(breadth_n: int = 200, write: bool = True) -> dict:
 
     if lst is not None and not lst.empty:
         top = lst.nlargest(min(breadth_n, len(lst)), "nmc")
-        snap["breadth"] = fetch_ma_breadth(top["symbol"].tolist())
+        # 盘中跑时新浪日线可能已经带出今天那根半成品，所以显式 asof 必须传下去。
+        snap["breadth"] = fetch_ma_breadth(top["symbol"].tolist(), asof=_want)
     else:
         snap["breadth"] = {"error": "无股票列表"}
 
     snap["done"] = True
     # 按数据日命名（见 snapshot_asof 的注释）。拿不到 as-of 时退回运行日，
     # 但那种情况下上面的 checks 也会失败、不会提交，所以不会把错位的文件留在仓库里。
-    asof = snapshot_asof(idx)
-    snap["data_asof"] = asof.isoformat() if asof else None
+    asof_day = _want or _latest
+    snap["data_asof"] = asof_day.isoformat() if asof_day else None
     if write:
-        save_snapshot(snap, asof)
+        save_snapshot(snap, asof_day)
     return snap
 
 

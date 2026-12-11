@@ -600,6 +600,12 @@ _RS_SRC = (SRC.parent / "refresh_snapshot.py").read_text(encoding="utf-8")
 check_true("补跑模式存在", "--ensure-last" in _RS_SRC)
 check_true("补跑会核对数据日与目标日是否一致",
            'data_asof' in _RS_SRC and "不是 {target}" in _RS_SRC)
+# 2026-12-11：GitHub 把 12-10 21:40 与 12-11 08:45 两班整班跳过，数据停在 12-09。
+# 盘中补抓必须能"按日期"取涨跌停与广度，否则会把今天的半成品当成昨天收盘写进去。
+check_true("补抓模式存在（--asof）", "--asof" in _RS_SRC)
+_D_SRC = (SRC.parent / "cn_data.py").read_text(encoding="utf-8")
+check_true("build_snapshot 支持 asof（涨跌停按日期取）", "fetch_limit_pools(d=_want" in _D_SRC)
+check_true("build_snapshot 支持 asof（广度截到那天）", "fetch_ma_breadth(top[\"symbol\"].tolist(), asof=_want)" in _D_SRC)
 
 # 节假日：涨停池给的是上一交易日 -> 不能拿上一交易日收盘冒充今天
 ns["fetch_rt_limits"] = lambda: {"date": "20261207", "zt": 51, "dt": 42}

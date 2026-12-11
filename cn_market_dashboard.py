@@ -1993,6 +1993,28 @@ def pull_latest(key_suffix: str) -> None:
         st.rerun()
 
 
+def render_pull_entry(tag: str) -> None:
+    """落后时的补救入口：有密码就现场抓，没有就指到 Actions 手动触发。
+
+    原来无论有没有密码都摆一个「手动拉取一次」的展开器，点开却说「未配置
+    ADMIN_PASSWORD，页面内无法拉取」—— 等于给了一个假按钮（2026-12-11 用户截图指出）。
+    没配置密码时应该直接给一条能走的路，而不是先给希望再拒绝。
+    """
+    if not _admin_password():
+        st.markdown(
+            '<div class="lag-note" style="margin-top:4px;">自动任务由 GitHub Actions 更新。'
+            '如果它没跑成（免费 cron 延迟可达十几小时，偶尔整班跳过），可以到仓库的 '
+            '<b>Actions → Daily CN snapshot → Run workflow</b> 手动触发；'
+            '补抓某一天也可以用 <code>python refresh_snapshot.py --asof YYYY-MM-DD</code>。</div>',
+            unsafe_allow_html=True,
+        )
+        return
+    with st.expander("数据没更新？手动拉取一次（约 3–5 分钟）", expanded=False):
+        st.caption("补跑是 08:45 那次；如果它也失败了（GitHub 定时任务会延迟数小时），"
+                   "这里可以现场抓一次。抓到的快照按数据日命名，不会污染历史。")
+        pull_latest(tag)
+
+
 # ---- 侧边栏：数据来源与刷新（默认收起，不干扰访客）----
 with st.sidebar:
     st.markdown("#### 数据")
@@ -2046,10 +2068,7 @@ if _FRESH["holiday"]:
         f'<b>{_idx_asof}</b> 收盘，也就是上一交易日 · 这不是数据缺失</div>',
         unsafe_allow_html=True,
     )
-    with st.expander("若今天其实开了市，说明数据没抓到 —— 手动拉取一次", expanded=False):
-        st.caption("补跑是 08:45 那次；如果它也失败了（GitHub 定时任务会延迟数小时），"
-                   "这里可以现场抓一次。抓到的快照按数据日命名，不会污染历史。")
-        pull_latest("hol")
+    render_pull_entry("hol")
 elif _stale:
     _lim_note = (f"涨跌停取 {lim.get('date')}（{lim.get('stale_days', 0)} 天前）"
                  if lim.get("date") else "涨跌停数据缺失")
@@ -2063,10 +2082,7 @@ elif _stale:
         unsafe_allow_html=True,
     )
     # 侧边栏默认收起，藏在里面的按钮等于没有 —— 落后时把入口摆到正文里。
-    with st.expander("数据没更新？手动拉取一次（约 3–5 分钟）", expanded=False):
-        st.caption(f"补跑是 08:45 那次；如果它也失败了（GitHub 定时任务会延迟数小时），"
-                   f"这里可以现场抓一次。抓到的快照按数据日命名，不会污染历史。")
-        pull_latest("main")
+    render_pull_entry("main")
 elif _lag_soft:
     _soft = ("今晚 21:40 的全量任务可能还在跑（GitHub 定时任务会延迟数小时）"
              if _hm_now >= 2145 else
