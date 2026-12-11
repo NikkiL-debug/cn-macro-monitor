@@ -1254,6 +1254,13 @@ def decide(M: dict) -> dict:
                       "各层未见极端共振，按既定纪律执行。重点看下方缓冲表里最紧迫的那条线。")
             chips = [("中性仓位", "amber"), ("宽基为主", "green"), ("等数据补齐", "amber")]
 
+        # 杠杆层黄灯时，标题必须点名它。否则卡片上写「杠杆偏热」、行动条却只说「结构分化」，
+        # 两个结论对不上（2026-12-11 用户看到的正是这个：融资买入占比 11.26% 判黄，
+        # 行动条却只在讲小盘失血）。极端风格两种情形不改标题——它们本身就是更强的信号。
+        if level["leverage"] == "yellow" and not (_crowded or _weak):
+            title = title.replace("结构分化 → ", "杠杆偏热 + ", 1)
+            chips = [("别用融资加仓", "amber")] + list(chips)
+
     # ---- 黄灯不触发强制动作，但必须被看见 ----
     if level["leverage"] == "yellow":
         if rzyezb is not None and rzyezb >= TH["rzyezb"]["warn"]:

@@ -452,6 +452,24 @@ r = decide(mk(style20=-6.0, micro20=3.0, ma60=48.0))
 check("方向不一致 -> 走 mixed_mixed", "mixed_mixed" in r["triggers"], True)
 check_true("标题说「别押单一风格」", "别押单一风格" in r["title"])
 
+# 2026-12-11：杠杆层黄灯（融资买入占比 11.26% 进黄区）时，行动条却只说「结构分化」，
+# 和卡片上的「杠杆偏热」对不上。黄灯必须被标题点名。
+r = decide(mk(style20=-6.56, micro20=-7.90, ma60=48.0, rz_buy=11.0, rz_buy_pct=93.0))
+check("杠杆黄 + 小盘偏弱 -> 仍走 mixed_large", "mixed_large" in r["triggers"], True)
+check_true("杠杆黄时标题点名「杠杆偏热」", "杠杆偏热" in r["title"])
+check("杠杆黄时标题不再只说「结构分化」", r["title"].startswith("结构分化"), False)
+check_true("杠杆黄时给「别用融资加仓」chip",
+           any("别用融资加仓" == c[0] for c in r["chips"]))
+check_true("杠杆黄时仍保留风格读数（未到极端）", "未到极端" in r["title"])
+# 极端风格两种情形不改标题：它们本身是更强的信号，杠杆只进 cautions
+r = decide(mk(style20=-12.0, micro20=-15.0, ma60=48.0, rz_buy=11.0, rz_buy_pct=93.0))
+check_true("极端弱时标题仍说「别在底部割」", "别在底部割" in r["title"])
+check_true("极端弱时杠杆提示进 cautions",
+           any("融资买入占比" in c for c in r["cautions"]))
+# 杠杆绿灯时不受影响
+r = decide(mk(style20=-6.56, micro20=-7.90, ma60=48.0))
+check_true("杠杆绿时标题仍以「结构分化」开头", r["title"].startswith("结构分化"))
+
 # 两侧都缺时 trend 层有 2 项 unknown -> 会走 data_gap 而不是「结构分化」。
 # 这才是对的：没有大小盘数据就不该硬给结构建议。
 print()
