@@ -1968,9 +1968,11 @@ try:
 except Exception:
     _intraday = False
 
-# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"
+# 两融是 T+1 口径里最后落地的一项，页面上必须说清"杠杆层用的是哪天的数"。
+# 口径用**交易日**差，不用日历天：周五→周一差 1 个交易日、日历上却是 3 天，
+# 写「晚 3 天」会被读成"丢了三天数据"（2026-12-14 用户就是这么问的）。
 _mg_asof = mg_v["as_of"] if mg_v else None
-_mg_lag = ((_idx_asof - _mg_asof).days if (_idx_asof and _mg_asof) else None)
+_mg_lag = (weekdays_between(_mg_asof, _idx_asof) if (_idx_asof and _mg_asof) else None)
 
 def _admin_password() -> str:
     try:
@@ -2105,8 +2107,10 @@ elif _lag_soft:
 
 if _mg_lag is not None and _mg_lag >= 1:
     st.markdown(
-        f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 天）——'
-        f'两融是 T 日 20:00–21:00 发布，21:45 那次全量能拿到当日值；在此之前杠杆层用前一交易日口径</div>',
+        f'<div class="lag-note">两融数据 as-of <b>{_mg_asof}</b>（比指数晚 {_mg_lag} 个交易日）——'
+        f'两融是 T 日盘后才更新到东财，实测当晚 22:55 / 23:48 都还没出（12-11、12-14 两次），'
+        f'通常次日清晨才落地；所以 21:45 那份快照的杠杆层先用最近一个已发布的交易日，'
+        f'次日早晨的补跑会自动把当日两融补齐</div>',
         unsafe_allow_html=True,
     )
 

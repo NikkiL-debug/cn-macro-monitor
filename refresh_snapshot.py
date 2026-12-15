@@ -195,11 +195,46 @@ def snap_state(target: date) -> tuple[bool, str]:
     return True, f"{p.name} 已完整"
 
 
+def _margin_last() -> date | None:
+    """cache/margin.csv 里最后一天是哪天（读不到就 None）。"""
+    try:
+        import pandas as pd
+        s = pd.read_csv(D.CACHE / "margin.csv")["date"]
+        return pd.to_datetime(s).max().date()
+    except Exception:
+        return None
+
+
+def _maybe_refresh_margin(target: date) -> None:
+    """快照齐了、但两融还停在 target 之前 → 轻量补两融。
+
+    2026-12-15 发现：两融 T 日值在当晚 21:45 根本拿不到（12-11 23:48、12-14 22:55
+    两次实测东财都还停在 T-1），一般次日清晨才落地。于是每晚产出的快照，杠杆层必然
+    比指数晚一个交易日 —— 得靠次日早晨那次触发把当天的两融补进来。
+
+    代价只有几秒（只拉两融，不重抓 200 只个股），而且幂等：源还没更新时
+    refresh_margin_only(min_new=...) 什么都不写，不会刷出没有数据变化的提交。
+    """
+    ml = _margin_last()
+    if ml is None or ml >= target:
+        return
+    print(f"  快照已齐，但两融只到 {ml}（目标 {target}）→ 轻量补两融…")
+    res = D.refresh_margin_only(min_new=target)
+    if not res:
+        print("  两融接口没返回，跳过（下轮再试）")
+    elif res.get("skipped"):
+        print(f"  两融源仍停在 {res.get('margin_as_of')}：当日值还没发布，本轮不动")
+    else:
+        print(f"  两融已补到 {res.get('margin_as_of')}（margin.csv 已更新，"
+              f"{res.get('snapshot_file')} 记了 margin_refreshed_at）")
+
+
 def _run_for(target: date, now: datetime) -> int:
     """目标日的快照齐了就不抓；不齐就重建。--auto 与 --ensure-last 共用这一段。"""
     ok, why = snap_state(target)
     if ok:
         print(f"目标数据日 {target}：{why} → 本轮不抓取（{now:%m-%d %H:%M}）。")
+        _maybe_refresh_margin(target)
         return 0
     print(f"目标数据日 {target}：{why} → 重建（{now:%m-%d %H:%M}）。")
     # 目标日早于今天 = 补往日：必须允许写"数据日 != 今天"的快照，否则永远写不进去。
@@ -210,7 +245,9 @@ def _auto() -> int:
     """定时任务入口：按此刻该有的快照日决定做什么，幂等。
 
     一个晚上触发五次也只会有一次真抓取：第一次建成之后，后面四次都在
-    `snap_state` 那一关就退出了，连一个 HTTP 请求都不发。
+    `snap_state` 那一关就退出了，不碰指数/广度。唯一例外是两融：
+    T 日晚 21:45 拿不到当日两融（常次日清晨才落地），所以次日早晨那次
+    会单独轻量补一次两融（几秒），补完才真正收工。
     """
     now = datetime.now(D.CN_TZ)
     target = expected_day(now)

@@ -752,6 +752,44 @@ finally:
         setattr(_D4, _k, _v)
     _sh.rmtree(_tmp2, ignore_errors=True)
 
+print()
+print("=" * 64)
+print("[16g] 两融 T 日值当晚拿不到 → 次日早晨补（2026-12-15）")
+print("=" * 64)
+# 12-11 快照 fetched_at 23:48 时 margin.csv 还停在 12-10；12-14 快照 22:55 时停在 12-11。
+# 所以「21:45 两融已落地」这个前提两次都不成立 —— 只能次日早晨轻量补。
+check_true("--auto 里调用了两融补偿", "_maybe_refresh_margin" in _RS_SRC)
+check_true("补偿用 min_new 版本（源没更新时什么都不写）",
+           "refresh_margin_only(min_new=target)" in _RS_SRC)
+
+_tmp3 = Path(_tf.mkdtemp())
+_orig_mc = _D4.CACHE
+_orig_fm = _D4.fetch_margin
+try:
+    _D4.CACHE = _tmp3
+    _mdl = pd.DataFrame({"date": pd.to_datetime(["2026-12-09", "2026-12-10"]),
+                         "rzye": [1.0, 2.0], "rzjme": [1.0, 2.0], "rzyezb": [2.4, 2.5],
+                         "ltsz": [1.0, 2.0], "rzmre": [1.0, 2.0]})
+    _D4.fetch_margin = lambda *a, **k: _mdl.copy()
+
+    _r = _D4.refresh_margin_only(min_new=date(2026, 12, 11))
+    check("源只到 T-1 而要求 T → 标记 skipped", bool(_r.get("skipped")), True)
+    check("skipped 时不写 margin.csv（不刷无意义的提交）", (_tmp3 / "margin.csv").exists(), False)
+
+    _r2 = _D4.refresh_margin_only(min_new=date(2026, 12, 10))
+    check("源已到 T → 正常写盘", bool(_r2.get("skipped")), False)
+    check("margin.csv 已落盘", (_tmp3 / "margin.csv").exists(), True)
+    check("不传 min_new → 行为不变（手动 --margin-only 照常写）",
+          bool(_D4.refresh_margin_only().get("skipped")), False)
+finally:
+    _D4.CACHE = _orig_mc
+    _D4.fetch_margin = _orig_fm
+    _sh.rmtree(_tmp3, ignore_errors=True)
+
+# 页面口径：交易日差，不是日历天（周五→周一 = 1 个交易日，写「晚 3 天」会被读成丢了三天）
+check_true("两融滞后按交易日计", "weekdays_between(_mg_asof, _idx_asof)" in
+           SRC.read_text(encoding="utf-8"))
+
 # 节假日：涨停池给的是上一交易日 -> 不能拿上一交易日收盘冒充今天
 ns["fetch_rt_limits"] = lambda: {"date": "20261207", "zt": 51, "dt": 42}
 check("节假日盘中 -> None", rs(datetime(2026, 12, 8, 10, 30))[0], None)

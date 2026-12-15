@@ -581,21 +581,32 @@ def build_snapshot(breadth_n: int = 200, write: bool = True,
     return snap
 
 
-def refresh_margin_only() -> dict | None:
+def refresh_margin_only(min_new: date | None = None) -> dict | None:
     """只重拉两融 CSV，不重跑 200 只个股广度。
 
-    **2026-12 起不再是定时任务**：19:20/21:10 两班合并成 21:40 一班，那时两融已经落地，
-    所以不需要盘前单独补。保留这个函数只为手动救急（`python cn_data.py --margin-only`）。
+    **2026-12 起不再是定时任务**：19:20/21:10 两班合并成 21:45 一班。
+    保留这个函数给两处用：① 手动救急 `python cn_data.py --margin-only`；
+    ② 次日早晨的 `--auto` 发现「快照齐了但两融仍停在 T-1」时自动补一次（见 refresh_snapshot）。
+
+    为什么早晨必须补：两融 T 日值在当晚 21:45 拿不到（2026-12-11 23:48、12-14 22:55
+    两次实测东财都还停在 T-1），一般次日清晨才落地。所以 21:45 那份快照的杠杆层必然
+    是 T-1 口径，得靠早晨这一下把 T 日两融补进来。
 
     关键约束：
     1) 绝不生成当日新的 snap_YYYYMMDD.json，也不改原快照的 fetched_at——
        否则盘前就会把「今天」写进 _hist_dates()，导致看板误判今天已有收盘快照。
     2) 只更新 cache/margin.csv，并在原最新快照里记录 margin_refreshed_at；
        看板的 _HIST_SIG 监听了 margin.csv 的 mtime，刷新后会自动重算尾部 5 天状态。
+    3) **min_new**：只要「不早于这一天」的新行。源还没更新到那天时什么都不写 ——
+       否则每轮补跑都会改一次快照里的 margin_refreshed_at，刷出一堆没有数据变化的提交。
     """
     m = fetch_margin()
     if m is None or m.empty:
         return None
+    latest = m["date"].max().date()
+    if min_new is not None and latest < min_new:
+        return {"margin_ok": True, "margin_as_of": latest.isoformat(), "rows": int(len(m)),
+                "refreshed_at": None, "snapshot_file": None, "skipped": True}
     m.to_csv(CACHE / "margin.csv", index=False)
 
     now_s = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
