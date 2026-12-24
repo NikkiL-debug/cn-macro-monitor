@@ -1,5 +1,5 @@
 {
-"built_at":"2026-12-24 06:44:50","start":"2016-01-01","end":"2026-12-23","n":2668,"n_snap":13,
+"built_at":"2026-12-24 19:46:51","start":"2016-01-01","end":"2026-12-24","n":2669,"n_snap":14,
 "entries":[
 {"date": "2016-01-01", "items": {"dt": "unknown", "erp": "unknown", "erp_s": "unknown", "ma20_60": "unknown", "pe": "unknown", "rz5d": "green", "rz_buy": "unknown", "rzyezb": "yellow"}, "leverage": "yellow", "trend": "unknown", "vals": {"dt": null, "ma20": null, "ma60": null, "zt": null}, "valuation": "unknown"},
 {"date": "2016-01-04", "items": {"dt": "unknown", "erp": "green", "erp_s": "green", "ma20_60": "unknown", "pe": "red", "rz5d": "green", "rz_buy": "green", "rzyezb": "red"}, "leverage": "red", "trend": "unknown", "vals": {"dt": null, "ma20": null, "ma60": null, "zt": null}, "valuation": "red"},
@@ -2668,6 +2668,7 @@
 {"date": "2026-12-18", "items": {"dt": "green", "erp": "green", "erp_s": "green", "ma20_60": "yellow", "pe": "green", "rz5d": "green", "rz_buy": "green", "rzyezb": "green"}, "leverage": "green", "trend": "yellow", "vals": {"dt": 12, "ma20": 49.5, "ma60": 47.5, "zt": 50}, "valuation": "green"},
 {"date": "2026-12-21", "items": {"dt": "green", "erp": "green", "erp_s": "green", "ma20_60": "yellow", "pe": "green", "rz5d": "green", "rz_buy": "green", "rzyezb": "green"}, "leverage": "green", "trend": "yellow", "vals": {"dt": 10, "ma20": 43.0, "ma60": 48.0, "zt": 86}, "valuation": "green"},
 {"date": "2026-12-22", "items": {"dt": "green", "erp": "green", "erp_s": "green", "ma20_60": "yellow", "pe": "green", "rz5d": "green", "rz_buy": "green", "rzyezb": "green"}, "leverage": "green", "trend": "yellow", "vals": {"dt": 22, "ma20": 45.0, "ma60": 51.5, "zt": 32}, "valuation": "green"},
-{"date": "2026-12-23", "items": {"dt": "green", "erp": "green", "erp_s": "green", "ma20_60": "yellow", "pe": "green", "rz5d": "green", "rz_buy": "green", "rzyezb": "green"}, "leverage": "green", "trend": "yellow", "vals": {"dt": 24, "ma20": 47.47, "ma60": 48.48, "zt": 32}, "valuation": "green"}
+{"date": "2026-12-23", "items": {"dt": "green", "erp": "green", "erp_s": "green", "ma20_60": "yellow", "pe": "green", "rz5d": "green", "rz_buy": "green", "rzyezb": "green"}, "leverage": "green", "trend": "yellow", "vals": {"dt": 24, "ma20": 47.47, "ma60": 48.48, "zt": 32}, "valuation": "green"},
+{"date": "2026-12-24", "items": {"dt": "green", "erp": "green", "erp_s": "green", "ma20_60": "yellow", "pe": "green", "rz5d": "green", "rz_buy": "green", "rzyezb": "green"}, "leverage": "green", "trend": "yellow", "vals": {"dt": 14, "ma20": 45.5, "ma60": 47.0, "zt": 62}, "valuation": "green"}
 ]
 }
