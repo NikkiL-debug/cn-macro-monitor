@@ -1,5 +1,5 @@
 {
-"built_at":"2026-12-25 19:35:06","start":"2016-01-01","end":"2026-12-25","n":2670,"n_snap":15,
+"built_at":"2026-12-28 07:26:32","start":"2016-01-01","end":"2026-12-25","n":2670,"n_snap":15,
 "entries":[
 {"date": "2016-01-01", "items": {"dt": "unknown", "erp": "unknown", "erp_s": "unknown", "ma20_60": "unknown", "pe": "unknown", "rz5d": "green", "rz_buy": "unknown", "rzyezb": "yellow"}, "leverage": "yellow", "trend": "unknown", "vals": {"dt": null, "ma20": null, "ma60": null, "zt": null}, "valuation": "unknown"},
 {"date": "2016-01-04", "items": {"dt": "unknown", "erp": "green", "erp_s": "green", "ma20_60": "unknown", "pe": "red", "rz5d": "green", "rz_buy": "green", "rzyezb": "red"}, "leverage": "red", "trend": "unknown", "vals": {"dt": null, "ma20": null, "ma60": null, "zt": null}, "valuation": "red"},
