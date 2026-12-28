@@ -30,7 +30,8 @@ cn_market_dashboard.py — A 股宏观状态与杠杆情绪看板
 · 过期判定按工作日与发布时点，周末/周一早盘不再每周误报一次黄色警告。
 · 2026-12 指数持仓与盘前定纪律适配：
   1) 行动条标签按时段动态切换（今日纪律 / 昨日纪律 / 明日纪律）；
-  2) 去掉盘中 60s 自动轮询，盘中不展示波动的涨跌停家数（仍保留节假日校验）；
+  2) 行情条盘中 60s 轮询；盘中照常展示涨跌停家数，但标「盘中，还在变」、不并列阈值
+     （2026-12-09 曾把盘中家数藏掉，12-28 用户要求加回来：它就在成交额旁边，是看情绪的重要一眼）；
   3) decide() 文案全部改为「宽基 + 行业指数」低频纪律，去掉个股做T/止损与融资盘指令；
   4) 新鲜度与两融滞后提示适配「21:45 全量（外部定时器三轮）+ 次日补跑」调度。
 """
@@ -1723,10 +1724,13 @@ def fetch_rt_quotes() -> dict:
     return {}
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def fetch_rt_limits() -> dict | None:
-    """当日涨跌停家数（TTL 15 分钟）。盘前/低频指数持仓无需高频轮询东财接口，
-    这里仅用于校验今日是否为交易日，以及 15:05 收盘后展示官方收盘涨跌停家数。
+    """当日涨跌停家数（TTL 120s）。
+
+    两个用途：① 校验今天是不是交易日（日期不等于今天 → 按休市隐藏整条）；
+    ② 行情条里报家数。盘中也在展示，所以 TTL 给 120s 而不是 900s ——
+    家数一分钟内变化不大，但 15 分钟就太旧了，跟 60s 的报价刷新对不上。
     """
     try:
         lp = D.fetch_limit_pools(back=1)
@@ -1765,9 +1769,11 @@ def rt_bar_html(q: dict, mode: str, lp: dict | None, ts: str) -> str:
         # 会误读成地量。所以盘中只报累计额，倍数交给收盘后的判级去算。
         _sfx = "（盘中累计）" if mode == "live" else ""
         meta.append(f'全A成交额 <b>{q[RT_CODES["all_a"]]["amount_yi"]:,.0f} 亿</b>{_sfx}')
-    if mode == "close" and lp and lp.get("zt") is not None:
-        # 盘中涨跌停家数波动大（跌停常被撬板），指数持仓不需要看；仅在收盘后展示官方收盘家数。
-        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>')
+    if lp and lp.get("zt") is not None:
+        # 盘中家数还在变（跌停常被撬板，盘中数往往高于收盘数），所以盘中只报家数、
+        # 不并列阈值，并明说"还在变"。2026-12-09 曾把盘中家数整条藏掉，12-28 加回来。
+        _lsfx = "（盘中，还在变）" if mode == "live" else ""
+        meta.append(f'涨停 <b>{lp["zt"]}</b> / 跌停 <b>{lp["dt"] if lp["dt"] is not None else "—"}</b>{_lsfx}')
     meta.append(ts)
     tag = "实时" if mode == "live" else "今日收盘"
     tail = "仅展示，判级仍用收盘口径" if mode == "live" else "已收盘，判级仍用快照口径"
@@ -1829,16 +1835,28 @@ def render_realtime() -> None:
     而顶栏时钟还在走 —— 看起来像"价格一直没变"，比两者都冻结更误导。现在按用户选择
     改成盘中 60 秒轮询（一天约 340 次 GET，每次只拿 6 个指数，接口很轻）。
 
-    窗口外不请求、直接用页面加载时那一份：这样夜间挂着也不会空刷接口。
+    窗口外不请求，**沿用窗口内最后一次取到的那份**（存在 session_state 里）。
+    绝不能退回模块级的 `_rt_mode/_rt_q`：那是页面加载那一刻的口径 —— 14:00 打开的
+    页面，15:06 窗口一关就会从「今日收盘」倒回「实时」，价格停在 14:00、时钟还在跳、
+    涨跌停也不见了（2026-12-28 用户报的就是这个）。
     """
     now = datetime.now(CN_TZ)
     if rt_poll_window(now):
         mode, q, lp = rt_state(now)
+        ts = now.strftime("%H:%M:%S") if mode == "live" else now.strftime("%H:%M")
+        if mode:
+            st.session_state["_rt_last"] = (mode, q, lp, ts)
     else:
-        mode, q, lp = _rt_mode, _rt_q, _rt_lp
+        cached = st.session_state.get("_rt_last")
+        if cached is not None:
+            mode, q, lp, ts = cached
+        else:
+            # 页面本来就是收盘后（或开盘前）打开的：模块级那一次就是最新的，
+            # 时间戳用加载时刻，别用 now —— 否则数据冻结、时间还在走。
+            mode, q, lp = _rt_mode, _rt_q, _rt_lp
+            ts = _now_rt.strftime("%H:%M") if mode == "close" else _now_rt.strftime("%H:%M:%S")
     if not mode:
         return
-    ts = now.strftime("%H:%M:%S") if mode == "live" else now.strftime("%H:%M")
     st.markdown(rt_bar_html(q, mode, lp, ts), unsafe_allow_html=True)
 
 

@@ -562,11 +562,16 @@ check_true("成交额已换算成亿元", "14,889 亿" in _h_close)
 check_true("涨停家数带进条里", "涨停 <b>108</b>" in _h_close)
 check("空报价不崩", rb({}, "close", None, "15:36") != "", True)
 # 盘中：成交额是当日累计，必须自己标出来，否则会被当成收盘口径读。
-# 2026-12 修订：盘中不再展示涨跌停家数（跌停常被撬板、波动大，指数持仓不需要看），
-# 只在收盘后展示官方收盘数。
+# 2026-12-09 曾把盘中涨跌停家数藏掉，12-28 用户要求加回来（它就在成交额旁边）。
+# 盘中报家数但不并列阈值，并明说"还在变"（跌停常被撬板，盘中数往往高于收盘数）。
 check_true("盘中成交额标「盘中累计」", "盘中累计" in _h_live)
 check("收盘口径不标「盘中累计」", "盘中累计" in _h_close, False)
-check("盘中不展示涨跌停家数", "涨停" in _h_live, False)
+check_true("盘中展示涨跌停家数（加回来了）", "涨停 <b>108</b>" in _h_live)
+check_true("盘中标注「还在变」", "还在变" in _h_live)
+check("收盘口径不标「还在变」", "还在变" in _h_close, False)
+check("涨跌停排在成交额之后、时间戳之前",
+      _h_live.index("全A成交额") < _h_live.index("涨停 <b>") < _h_live.index("10:30:00"), True)
+check("无涨跌停数据时只少这一项，不崩", "涨停 <b>" in rb(_q2, "live", None, "10:30:00"), False)
 
 print()
 print("=" * 64)
@@ -600,6 +605,16 @@ check("15:05 收盘后仍刷一次拿定盘价", _rpw(datetime(2026, 12, 8, 15, 
 check("15:06 出窗口（停止请求）", _rpw(datetime(2026, 12, 8, 15, 6)), False)
 check("20:00 夜间不请求", _rpw(datetime(2026, 12, 8, 20, 0)), False)
 check("周六不请求", _rpw(datetime(2026, 12, 5, 10, 0)), False)
+
+# 2026-12-28：窗口一关（15:06）不能再退回模块级 _rt_mode/_rt_q —— 那是页面加载那一刻的
+# 口径。14:00 打开的页面会在 15:06 从「今日收盘」倒回「实时」：价格停在 14:00、时钟还在
+# 跳、涨跌停也没了。窗口内最后一次的结果必须存起来沿用。
+_DS = SRC.read_text(encoding="utf-8")
+check_true("窗口内最后一次结果存进 session_state", 'st.session_state["_rt_last"]' in _DS)
+check_true("窗口外读 session_state 那份（不直接用模块级）",
+           'st.session_state.get("_rt_last")' in _DS)
+check_true("窗口外时间戳用加载时刻，不用 now（否则数据冻结、时间还在走）",
+           'ts = _now_rt.strftime("%H:%M") if mode == "close"' in _DS)
 
 print()
 print("=" * 64)
