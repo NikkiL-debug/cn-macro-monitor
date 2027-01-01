@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2027-01-01 04:42:40",
+  "fetched_at": "2027-01-02 05:01:42",
   "index_ok": {
     "hs300": true,
     "zz500": true,
@@ -18,7 +18,7 @@
     "tried": [
       "2026-12-31"
     ],
-    "stale_days": 1
+    "stale_days": 2
   },
   "sector_ok": {
     "000928": true,
@@ -40,7 +40,7 @@
     "tried": 200,
     "ok": 200,
     "as_of": "2026-12-31",
-    "elapsed": 47.5
+    "elapsed": 44.3
   },
   "done": true,
   "data_asof": "2026-12-31"
